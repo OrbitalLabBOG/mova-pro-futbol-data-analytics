@@ -114,6 +114,8 @@ def points_projection(history: pd.DataFrame, roster: pd.DataFrame, modelos: dict
     if disponibilidad is not None:
         from mova_fpl.data.live import aplicar_disponibilidad
         proba = aplicar_disponibilidad(proba, disponibilidad)
+    if hasattr(modelos["minutes"], "reconcile_squad_availability"):
+        proba = modelos["minutes"].reconcile_squad_availability(roster, proba)
     scoring = get_rules(season).SCORING
     desglose = modelos["points"].project(history, roster, proba, scoring,
                                          scoring.defcon_thresholds, equipos=equipos)
@@ -163,6 +165,8 @@ def fixture_horizon_projection(*, history: pd.DataFrame, roster: pd.DataFrame,
     probability = _proba_minutos(history, current, modelos["minutes"])
     if disponibilidad is not None:
         probability = aplicar_disponibilidad(probability, disponibilidad)
+    if hasattr(modelos["minutes"], "reconcile_squad_availability"):
+        probability = modelos["minutes"].reconcile_squad_availability(current, probability)
     by_probability = {
         int(element): values
         for element, values in zip(current["element"], probability)

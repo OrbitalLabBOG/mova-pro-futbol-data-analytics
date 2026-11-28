@@ -4,5 +4,6 @@ scipy==1.16.3
 scikit-learn==1.7.2
 pulp==3.3.0
 joblib==1.5.2
+lightgbm==4.7.0
 psycopg[binary]==3.3.4
 playwright==1.58.0

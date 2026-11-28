@@ -58,7 +58,7 @@ class ModelOpsService:
             "contract_version": MODEL_CONTRACT_VERSION,
             "interfaces": {
                 "train": {"mode": "candidate_only", "promotes_runtime": False,
-                          "architectures": ["baseline", "participation_v2"]},
+                          "architectures": ["baseline", "participation_v2", "v2"]},
                 "predict": {"mode": "immutable_projection", "promotes_runtime": False},
                 "explain": {"mode": "read_only", "promotes_runtime": False},
                 "evaluate": {"mode": "final_scorecard", "promotes_runtime": False},
@@ -125,7 +125,7 @@ class ModelOpsService:
               idempotency_key: str, architecture: str = "baseline") -> dict:
         """Fit both model families and publish a non-active candidate manifest."""
         _assert_audit(actor, reason, idempotency_key)
-        if architecture not in {"baseline", "participation_v2"}:
+        if architecture not in {"baseline", "participation_v2", "v2"}:
             raise ValueError("unknown minutes architecture")
         if not isinstance(version, str) or not SEMVER.fullmatch(version):
             raise ValueError("version debe usar semver X.Y.Z")
