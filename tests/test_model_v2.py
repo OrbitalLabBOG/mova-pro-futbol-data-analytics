@@ -1,0 +1,217 @@
+"""Contract, causality, and integration tests for MOVA FPL v2.0.0 models."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mova_fpl.analytics.market import (
+    MarketDixonColesPointsModel,
+    infer_dixon_coles_lambdas,
+    power_devig,
+)
+from mova_fpl.analytics.model_training import fit_candidate_models
+from mova_fpl.analytics.projection import projection_signature
+from mova_fpl.engine.projection import fixture_horizon_projection, points_projection
+from mova_fpl.models.minutes_v2 import (
+    FEATURES_V2,
+    MinutesModelV2,
+    apply_squad_conservation,
+    build_v2_features,
+)
+from mova_fpl.models.points import COMPONENTES
+from mova_fpl.models.points_v2 import PointsModelV2
+from mova_fpl.models.registry import load
+
+
+def _synthetic_panel(seasons=("2023-24", "2024-25", "2025-26"), n_gws=8) -> pd.DataFrame:
+    """Build a realistic multi-season, 2-team panel (15 players/team) for fast unit tests."""
+    rng = np.random.default_rng(7)
+    rows = []
+    teams = [("Arsenal", 1), ("Brentford", 2)]
+    positions = ["GKP", "GKP", "DEF", "DEF", "DEF", "DEF", "DEF",
+                 "MID", "MID", "MID", "MID", "MID", "FWD", "FWD", "FWD"]
+    fixture_id = 1
+    for s_idx, season in enumerate(seasons):
+        for gw in range(1, n_gws + 1):
+            hg = int(rng.poisson(1.6))
+            ag = int(rng.poisson(1.1))
+            for t_idx, (team, tid) in enumerate(teams):
+                opp_name, opp_id = teams[1 - t_idx]
+                was_home = 1 if t_idx == 0 else 0
+                for p_idx, pos in enumerate(positions):
+                    el = t_idx * 100 + p_idx + 1
+                    pk = f"{team.lower()}_p{p_idx + 1}"
+                    is_starter = p_idx in (0, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13)
+                    if is_starter:
+                        mins = 90 if rng.random() < 0.85 else (25 if rng.random() < 0.5 else 0)
+                    else:
+                        mins = 20 if rng.random() < 0.30 else 0
+                    xg = float(rng.uniform(0.05, 0.55)) if mins > 0 and pos in ("MID", "FWD") else 0.02
+                    xa = float(rng.uniform(0.02, 0.35)) if mins > 0 and pos != "GKP" else 0.0
+                    rows.append({
+                        "season": season,
+                        "gw": gw,
+                        "fixture": fixture_id,
+                        "element": el,
+                        "player_key": pk,
+                        "name": f"{team} Player {p_idx + 1}",
+                        "team": team,
+                        "opponent_team": opp_id,
+                        "was_home": was_home,
+                        "position": pos,
+                        "value": int(95 - p_idx * 3) if is_starter else 45,
+                        "minutes": mins,
+                        "starts": 1 if mins >= 60 else 0,
+                        "goals_scored": int(rng.poisson(xg)) if mins > 0 else 0,
+                        "assists": int(rng.poisson(xa)) if mins > 0 else 0,
+                        "expected_goals": xg if mins > 0 else 0.0,
+                        "expected_assists": xa if mins > 0 else 0.0,
+                        "defensive_contribution": int(rng.poisson(9 if pos == "DEF" else 5)) if mins >= 60 else 0,
+                        "bps": int(rng.integers(12, 35)) if mins >= 60 else (6 if mins > 0 else 0),
+                        "bonus": 0,
+                        "yellow_cards": 1 if (mins > 0 and rng.random() < 0.12) else 0,
+                        "red_cards": 0,
+                        "saves": int(rng.poisson(3)) if (pos == "GKP" and mins >= 60) else 0,
+                        "penalties_saved": 0,
+                        "own_goals": 0,
+                        "team_h_score": hg,
+                        "team_a_score": ag,
+                        "total_points": 2 if mins >= 60 else (1 if mins > 0 else 0),
+                    })
+            fixture_id += 1
+    return pd.DataFrame(rows)
+
+
+def test_minutes_v2_features_strictly_causal():
+    panel = _synthetic_panel(seasons=("2024-25", "2025-26"), n_gws=6)
+    base_built = build_v2_features(panel)
+
+    # Mutate GW6 minutes & starts drastically: GW1..GW5 features must remain identical
+    mutated = panel.copy()
+    mutated.loc[(mutated["season"] == "2025-26") & (mutated["gw"] == 6), "minutes"] = 0
+    mutated.loc[(mutated["season"] == "2025-26") & (mutated["gw"] == 6), "starts"] = 0
+    mut_built = build_v2_features(mutated)
+
+    earlier = (base_built["season"] == "2025-26") & (base_built["gw"] < 6)
+    pd.testing.assert_frame_equal(
+        base_built.loc[earlier, FEATURES_V2].reset_index(drop=True),
+        mut_built.loc[earlier, FEATURES_V2].reset_index(drop=True),
+    )
+
+
+def test_squad_conservation_reallocates_injured_minutes():
+    # 15 players on one team; 2 starters zeroed out as injured -> healthy teammates absorb mass
+    df = pd.DataFrame({
+        "season": ["2026-27"] * 15,
+        "gw": [12] * 15,
+        "team": ["Arsenal"] * 15,
+        "fixture": [101] * 15,
+    })
+    proba = np.zeros((15, 3), dtype=float)
+    # 2 injured starters (pinned at 0)
+    proba[:2] = [1.0, 0.0, 0.0]
+    # 9 healthy starters
+    proba[2:11] = [0.10, 0.15, 0.75]
+    # 4 healthy subs
+    proba[11:] = [0.40, 0.40, 0.20]
+
+    before_p60_sum = proba[:, 2].sum()
+    reconciled = apply_squad_conservation(df, proba, target_play=15.0, target_60=10.2, eta=0.90)
+
+    assert np.allclose(reconciled.sum(axis=1), 1.0)
+    assert np.all((reconciled >= 0.0) & (reconciled <= 1.0))
+    # Injured players stay at 0
+    assert np.allclose(reconciled[:2, 1:], 0.0)
+    # Healthy teammates absorb probability mass toward target_60=10.2
+    assert reconciled[:, 2].sum() > before_p60_sum + 1.0
+
+
+def test_dixon_coles_and_market_v2_two_sided_adjustment():
+    p = power_devig([1.45, 4.60, 7.20])
+    assert pytest.approx(float(p.sum()), abs=1e-6) == 1.0
+    lh, la, cs_h, cs_a, rmse = infer_dixon_coles_lambdas(p, 0.58, rho=-0.10)
+    assert lh > la
+    assert cs_h > cs_a
+    assert rmse < 0.02
+
+    panel = _synthetic_panel(seasons=("2024-25", "2025-26"), n_gws=6)
+    pts = PointsModelV2().fit(panel)
+    history = panel[panel["gw"] < 6]
+    roster = panel[(panel["season"] == "2025-26") & (panel["gw"] == 6)].copy()
+    proba = np.tile([0.1, 0.1, 0.8], (len(roster), 1))
+
+    from mova_fpl.rules import get as get_rules
+    scoring = get_rules("2025-26").SCORING
+    equipos = {1: "Arsenal", 2: "Brentford"}
+    base_out = pts.project(history, roster, proba, scoring, scoring.defcon_thresholds, equipos=equipos)
+
+    fid = int(roster["fixture"].iloc[0])
+    mkt = MarketDixonColesPointsModel(
+        pts,
+        [{"fixture": fid, "lambda_home": 2.8, "lambda_away": 0.5, "p_cs_home": 0.62, "p_cs_away": 0.06}],
+    )
+    mkt_out = mkt.project(history, roster, proba, scoring, scoring.defcon_thresholds, equipos=equipos)
+
+    # Home team (Arsenal) should gain both goal points AND clean-sheet points vs base!
+    home_mask = roster["was_home"].to_numpy() == 1
+    assert mkt_out.loc[home_mask, "pts_goles"].sum() > base_out.loc[home_mask, "pts_goles"].sum()
+    assert mkt_out.loc[home_mask, "pts_cs"].sum() > base_out.loc[home_mask, "pts_cs"].sum()
+
+
+def test_fit_candidate_v2_and_projection_end_to_end(tmp_path: Path):
+    panel = _synthetic_panel(seasons=("2023-24", "2024-25", "2025-26"), n_gws=6)
+    records = fit_candidate_models(
+        panel,
+        version="2.0.0",
+        holdout="2025-26",
+        artifact_root=tmp_path,
+        architecture="v2",
+    )
+    assert records["minutes"]["version"] == "2.0.0"
+    assert records["points"]["version"] == "2.0.0"
+    assert (tmp_path / "minutes" / "minutes-2.0.0.joblib").is_file()
+    assert (tmp_path / "points" / "points-2.0.0.joblib").is_file()
+
+    # Load back via joblib and run both points_projection and fixture_horizon_projection
+    import joblib
+    models = {
+        "minutes": joblib.load(tmp_path / "minutes" / "minutes-2.0.0.joblib"),
+        "points": joblib.load(tmp_path / "points" / "points-2.0.0.joblib"),
+    }
+    history = panel[panel["gw"] < 6]
+    roster = panel[(panel["season"] == "2025-26") & (panel["gw"] == 6)].copy()
+    disp = np.ones(len(roster), dtype=float)
+    disp[0] = 0.0  # injured player
+
+    xp, detail = points_projection(
+        history, roster, models, "2025-26", con_desglose=True,
+        equipos={1: "Arsenal", 2: "Brentford"}, disponibilidad=disp,
+    )
+    assert len(xp) == len(roster)
+    assert np.all(np.isfinite(xp))
+    assert np.allclose(detail[list(COMPONENTES)].sum(axis=1), detail["xp"], atol=1e-9)
+    assert (detail["xp_sd"] >= 0.0).all()
+    assert detail["p_juega"].iloc[0] == pytest.approx(0.0, abs=1e-6)
+
+    # Multi-GW fixture horizon projection
+    schedule = pd.DataFrame([
+        {"gw": 6, "fixture": 1001, "team": "Arsenal", "opponent_team": 2, "was_home": 1},
+        {"gw": 6, "fixture": 1001, "team": "Brentford", "opponent_team": 1, "was_home": 0},
+        {"gw": 7, "fixture": 1002, "team": "Arsenal", "opponent_team": 2, "was_home": 0},
+        {"gw": 7, "fixture": 1002, "team": "Brentford", "opponent_team": 1, "was_home": 1},
+    ])
+    horizon = fixture_horizon_projection(
+        history=history, roster=roster, modelos=models, season="2025-26",
+        gw=6, horizon=2, schedule=schedule, disponibilidad=disp,
+    )
+    assert set(horizon.horizon_xp.keys()) == {6, 7}
+    assert len(horizon.horizon_xp[6]) == len(roster)
+
+    # Signature check: 2.0.0 uses two-sided Dixon-Coles, 1.1.0 stays unchanged
+    sig_v2 = projection_signature("2.0.0", "2.0.0", market=True)
+    sig_v1 = projection_signature("1.1.0", "1.1.0", market=True)
+    assert sig_v2["versions"]["market_model"] == "dixon_coles_two_sided"
+    assert sig_v1["versions"]["market_weight"] == 0.95

@@ -25,7 +25,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LD_LIBRARY_PATH=/usr/local/lib
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates chromium coinor-cbc curl fonts-liberation tini \
+      ca-certificates chromium coinor-cbc curl fonts-liberation libgomp1 tini \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 mova \
  && useradd --uid 10001 --gid 10001 --home-dir /var/lib/mova-fpl --no-create-home mova

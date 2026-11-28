@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
   "joblib>=1.5.0",
+  "lightgbm>=4.6.0,<5",
   "numpy>=2.0.0",
   "pandas>=2.3.0",
   "pulp>=3.3.0,<4",

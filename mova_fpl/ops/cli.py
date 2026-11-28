@@ -79,7 +79,7 @@ def parser() -> argparse.ArgumentParser:
     )
     model_train.add_argument("--version", required=True)
     model_train.add_argument("--holdout", default="2025-26")
-    model_train.add_argument("--architecture", choices=("baseline", "participation_v2"), default="baseline")
+    model_train.add_argument("--architecture", choices=("baseline", "participation_v2", "v2"), default="baseline")
     model_explain = model_commands.add_parser(
         "explain", help="explica una proyección sellada por jugador"
     )

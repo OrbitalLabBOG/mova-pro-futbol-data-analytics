@@ -8,8 +8,15 @@ from mova_fpl.data import live
 from mova_fpl.data.store import Store
 from mova_fpl.engine.projection import points_projection
 from mova_fpl.models.points import COMPONENTES
+from mova_fpl.models.points_v2 import PointsModelV2
 from mova_fpl.models.registry import git_sha, load
-from mova_fpl.analytics.market import MarketDefensePointsModel
+from mova_fpl.analytics.market import (
+    DIXON_COLES_RHO_V2,
+    MARKET_WEIGHT_ATT_V2,
+    MARKET_WEIGHT_DEF_V2,
+    MarketDefensePointsModel,
+    MarketDixonColesPointsModel,
+)
 
 HISTORY_SEASON = "2025-26"
 
@@ -19,7 +26,13 @@ def projection_signature(minutes_version: str, points_version: str, *, market: b
                 "projection_contract": "model-analytics-v2",
                 "history_state": "append_closed"}
     if market:
-        versions["market_weight"] = 0.95
+        if str(points_version).startswith("2."):
+            versions["market_model"] = "dixon_coles_two_sided"
+            versions["market_weight_def"] = MARKET_WEIGHT_DEF_V2
+            versions["market_weight_att"] = MARKET_WEIGHT_ATT_V2
+            versions["dc_rho"] = DIXON_COLES_RHO_V2
+        else:
+            versions["market_weight"] = 0.95
     return {"versions": versions, "code_git_sha": git_sha()}
 
 
@@ -42,7 +55,10 @@ def project_snapshot(*, boot: dict, fixtures: list, season: str, gw: int,
     models = {"minutes": load("minutes", minutes_version),
               "points": load("points", points_version)}
     if market_context is not None:
-        models["points"] = MarketDefensePointsModel(models["points"], market_context)
+        if isinstance(models["points"], PointsModelV2):
+            models["points"] = MarketDixonColesPointsModel(models["points"], market_context)
+        else:
+            models["points"] = MarketDefensePointsModel(models["points"], market_context)
     _, detail = points_projection(
         history, roster, models, season, con_desglose=True,
         equipos=live.teams(boot), disponibilidad=roster["disponibilidad"].to_numpy(),

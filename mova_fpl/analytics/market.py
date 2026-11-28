@@ -8,12 +8,16 @@ import unicodedata
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import least_squares
+from scipy.optimize import brentq, least_squares
 from scipy.stats import poisson
 
 from mova_fpl.models.points import PointsModel
+from mova_fpl.models.points_v2 import PointsModelV2
 
 MARKET_WEIGHT = 0.95  # seleccionado antes de holdout en el experimento versionado
+MARKET_WEIGHT_DEF_V2 = 0.75
+MARKET_WEIGHT_ATT_V2 = 0.65
+DIXON_COLES_RHO_V2 = -0.10
 
 _ALIASES = {
     "man city": "manchester city", "man utd": "manchester united",
@@ -132,3 +136,107 @@ class MarketDefensePointsModel(PointsModel):
             updated[away_mask] = ((1 - self._market_weight) * conceded[away_mask]
                                   + self._market_weight * lambda_home)
         return multiplier, np.clip(updated, .05, 5.5)
+
+
+def power_devig(values) -> np.ndarray:
+    """Power-method devigging: solve sum((1/o_i)^k) = 1 for k >= 1."""
+    q = 1.0 / np.asarray(values, dtype=float)
+    if q.sum() <= 1.0:
+        return q / q.sum()
+    try:
+        k = brentq(lambda x: float(np.sum(q ** x) - 1.0), 1.0, 5.0)
+        p = q ** k
+        return p / p.sum()
+    except ValueError:
+        return q / q.sum()
+
+
+def _dc_score_matrix(home: float, away: float, rho: float = DIXON_COLES_RHO_V2, max_goals: int = 10) -> np.ndarray:
+    goals = np.arange(max_goals + 1)
+    matrix = np.outer(poisson.pmf(goals, home), poisson.pmf(goals, away))
+    matrix[0, 0] *= max(0.01, 1.0 - home * away * rho)
+    matrix[0, 1] *= max(0.01, 1.0 + home * rho)
+    matrix[1, 0] *= max(0.01, 1.0 + away * rho)
+    matrix[1, 1] *= max(0.01, 1.0 - rho)
+    return matrix / matrix.sum()
+
+
+def infer_dixon_coles_lambdas(
+    p_1x2, p_over_25: float, *, rho: float = DIXON_COLES_RHO_V2
+) -> tuple[float, float, float, float, float]:
+    """Infer (lambda_home, lambda_away, p_cs_home, p_cs_away, fit_rmse) under Dixon-Coles."""
+    target = np.asarray(p_1x2, dtype=float)
+    tilt = float(np.clip(target[0] - target[2], -0.8, 0.8))
+    x0 = np.clip([2.7 * (0.5 + 0.32 * tilt), 2.7 * (0.5 - 0.32 * tilt)], 0.25, 4.0)
+
+    def residual(x):
+        m = _dc_score_matrix(float(x[0]), float(x[1]), rho=rho)
+        p_h = float(np.tril(m, -1).sum())
+        p_d = float(np.trace(m))
+        p_a = float(np.triu(m, 1).sum())
+        p_o = float(1.0 - sum(m[i, j] for i in range(3) for j in range(3) if i + j <= 2))
+        return np.array([p_h - target[0], p_d - target[1], p_a - target[2], p_o - p_over_25])
+
+    fit = least_squares(residual, x0, bounds=(0.1, 5.0), xtol=1e-8, ftol=1e-8)
+    lh, la = float(fit.x[0]), float(fit.x[1])
+    m = _dc_score_matrix(lh, la, rho=rho)
+    cs_h = float(m[:, 0].sum())
+    cs_a = float(m[0, :].sum())
+    rmse = float(np.sqrt(np.mean(residual(fit.x) ** 2)))
+    return lh, la, cs_h, cs_a, rmse
+
+
+class MarketDixonColesPointsModel(PointsModelV2):
+    """Two-sided (attack + defense) pre-deadline Dixon-Coles market odds adapter for PointsModelV2."""
+
+    def __init__(
+        self,
+        base: PointsModelV2,
+        context: list[dict],
+        *,
+        weight_def: float = MARKET_WEIGHT_DEF_V2,
+        weight_att: float = MARKET_WEIGHT_ATT_V2,
+        rho: float = DIXON_COLES_RHO_V2,
+    ):
+        self.__dict__ = copy.deepcopy(base.__dict__)
+        self._market_weight_def = float(weight_def)
+        self._market_weight_att = float(weight_att)
+        self._dc_rho = float(rho)
+        self._market_context: dict[int, tuple[float, float, float, float]] = {}
+        for row in context:
+            lh = float(row["lambda_home"])
+            la = float(row["lambda_away"])
+            if "p_cs_home" in row and "p_cs_away" in row:
+                cs_h, cs_a = float(row["p_cs_home"]), float(row["p_cs_away"])
+            else:
+                m = _dc_score_matrix(lh, la, rho=self._dc_rho)
+                cs_h, cs_a = float(m[:, 0].sum()), float(m[0, :].sum())
+            self._market_context[int(row["fixture"])] = (lh, la, cs_h, cs_a)
+
+    def _apply_market_override(
+        self,
+        roster: pd.DataFrame,
+        lam_team: np.ndarray,
+        lam_opp: np.ndarray,
+        p_cs_full: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        lt = lam_team.copy()
+        lo = lam_opp.copy()
+        cs = p_cs_full.copy()
+        work = roster.reset_index(drop=True)
+        fixtures = pd.to_numeric(work.get("fixture"), errors="coerce")
+        homes = pd.to_numeric(work.get("was_home"), errors="coerce") == 1
+        w_a, w_d = self._market_weight_att, self._market_weight_def
+        for fid, (lh, la, cs_h, cs_a) in self._market_context.items():
+            in_fix = fixtures == fid
+            h_mask = (in_fix & homes).to_numpy()
+            a_mask = (in_fix & ~homes).to_numpy()
+            if h_mask.any():
+                lt[h_mask] = np.exp(w_a * np.log(max(lh, 0.1)) + (1.0 - w_a) * np.log(np.maximum(lt[h_mask], 0.1)))
+                lo[h_mask] = np.exp(w_d * np.log(max(la, 0.1)) + (1.0 - w_d) * np.log(np.maximum(lo[h_mask], 0.1)))
+                cs[h_mask] = np.clip(w_d * cs_h + (1.0 - w_d) * cs[h_mask], 0.01, 0.85)
+            if a_mask.any():
+                lt[a_mask] = np.exp(w_a * np.log(max(la, 0.1)) + (1.0 - w_a) * np.log(np.maximum(lt[a_mask], 0.1)))
+                lo[a_mask] = np.exp(w_d * np.log(max(lh, 0.1)) + (1.0 - w_d) * np.log(np.maximum(lo[a_mask], 0.1)))
+                cs[a_mask] = np.clip(w_d * cs_a + (1.0 - w_d) * cs[a_mask], 0.01, 0.85)
+        return np.clip(lt, 0.1, 5.5), np.clip(lo, 0.05, 5.5), cs
