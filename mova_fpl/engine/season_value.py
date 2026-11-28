@@ -126,14 +126,29 @@ def opportunity_values(state, xp_matrix, ocfg, *, replenish=False):
     return values, extras
 
 
-def plan_season_value(state, xp_matrix, ocfg, model: SeasonValueModel):
+def plan_season_value(state, xp_matrix, ocfg, model: SeasonValueModel, *,
+                      solo: frozenset = frozenset()):
     if state.is_cold_start or not state.chips_available():
         return ChipVerdict(state.gw, None, 0., 0., "no available chip opportunity")
     values, extras = opportunity_values(state, xp_matrix, ocfg)
+    if solo:
+        values = {k: v for k, v in values.items() if k in solo}
+        extras = {k: v for k, v in extras.items() if k in solo}
+    if not values:
+        return ChipVerdict(state.gw, None, 0., 0., "todos los chips disponibles vetados")
     selected, evidence = model.choose(state, values)
-    hold = evidence["hold_value"]
-    threshold = (float(values[selected]) - (evidence["q_values"][selected] - hold)
-                 if selected else 0.)
-    import json
-    return ChipVerdict(state.gw, selected, float(values.get(selected, 0.)), threshold,
-                       json.dumps(evidence, sort_keys=True), values, extras.get(selected))
+    hold = float(evidence["hold_value"])
+    qvals = evidence["q_values"]
+    if selected:
+        margin = float(qvals[selected]) - hold
+        threshold = float(values[selected]) - margin
+        reason = (f"Bellman: Q({selected})={qvals[selected]:.2f} > Q(hold)={hold:.2f} "
+                  f"(+{margin:.2f} xP sobre esperar)")
+    else:
+        best_c = max(values, key=lambda c: float(qvals.get(c, -1e9)))
+        best_q = float(qvals.get(best_c, hold))
+        threshold = float(values[best_c]) + (hold - best_q)
+        reason = (f"Bellman HOLD: Q(hold)={hold:.2f} supera todos los chips "
+                  f"(mejor {best_c}={best_q:.2f}, faltan {hold - best_q:.2f} xP)")
+    return ChipVerdict(state.gw, selected, float(values.get(selected, 0.)),
+                       round(threshold, 2), reason, values, extras.get(selected))

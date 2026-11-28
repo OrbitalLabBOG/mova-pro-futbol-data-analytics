@@ -231,7 +231,7 @@ def acta_argv(config: RuntimeConfig, *, gw: int, horizon: int, chips: bool,
         "--json-out", str(out_dir / "candidates.json"),
     ]
     if chips:
-        argv.append("--chips")
+        argv.extend(["--chips", "--chip-planner", "auto"])
     if private_state_dir:
         argv.extend(["--private-team-state", str(private_state_dir)])
     if interventions_path:
@@ -756,6 +756,23 @@ def derive_open_decisions(sections: dict, *, gw: int) -> list[dict]:
                 add("captain_margin_tight", "decide",
                     f"Margen C vs VC de {margin} xP (< {CAPTAIN_MARGIN_XP}).",
                     captain=captain, vice_captain=vice)
+    chips_avail = squad_data.get("chips_available")
+    if isinstance(chips_avail, list) and chips_avail and gw is not None:
+        try:
+            from mova_fpl.rules import get as get_rules
+            season_now = (sections.get("snapshot") or {}).get("data", {}).get("season") or "2026-27"
+            win = get_rules(season_now).CHIPS.window_for(int(gw))
+            if win is not None:
+                rem = win.remaining(int(gw))
+                if rem <= len(chips_avail) + 3:
+                    add("chips_window_pressure", "decide",
+                        f"Ventana {win.name} cierra en GW{win.last_gw} ({rem} jornadas restantes): "
+                        f"quedan {len(chips_avail)} chip(s) disponibles ({', '.join(chips_avail)}). "
+                        f"Evaluar con `--chips` (Bellman) para no desperdiciar poderes.",
+                        window=win.name, last_gw=win.last_gw, remaining_gws=rem,
+                        chips_available=list(chips_avail))
+        except Exception:
+            pass
     conflicts = (sections["research_signals"].get("data") or {}).get("conflicts") or []
     if conflicts:
         add("research_conflicts", "decide",
