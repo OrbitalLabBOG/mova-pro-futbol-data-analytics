@@ -143,6 +143,46 @@ def _planner_chips(state, research) -> frozenset:
     return frozenset(disponibles) or frozenset({"__ninguno__"})
 
 
+def _load_season_value_model(season: str, *, planner_mode: str = "auto",
+                             explicit_path: str | None = None):
+    """Carga SeasonValueModel (Bellman) si esta disponible y es causal para `season`."""
+    if planner_mode == "heuristic":
+        return None
+    import os
+    candidates = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    else:
+        art_root = os.environ.get("MOVA_ARTIFACT_ROOT")
+        if art_root:
+            candidates.append(Path(art_root) / "strategy" / "season-value-1.0.0.json")
+        candidates.append(Path("/var/lib/mova-fpl/artifacts/strategy/season-value-1.0.0.json"))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw = payload.get("season_value") if isinstance(payload, dict) else None
+            if not isinstance(raw, dict) or not raw.get("samples"):
+                continue
+            train_seasons = (raw.get("metadata") or {}).get("train_seasons") or []
+            if any(str(s) >= str(season) for s in train_seasons):
+                continue
+            from mova_fpl.engine.season_value import SeasonValueModel
+            return SeasonValueModel(
+                version=str(raw.get("version", "1.0.0")),
+                samples=list(raw["samples"]),
+                metadata=dict(raw.get("metadata") or {}),
+            )
+        except Exception:
+            if planner_mode == "bellman":
+                raise
+            return None
+    if planner_mode == "bellman":
+        raise FileNotFoundError("no se encontro artefacto season-value para --chip-planner bellman")
+    return None
+
+
 def _do_nothing_decision(state: State, picks: tuple[dict, ...]):
     """Representa literalmente el estado previo; no optimiza ni cambia C/V."""
     from mova_fpl.engine.state import Decision
@@ -462,6 +502,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--delivery-scope", choices=("lineup-v1",))
     ap.add_argument("--chips", action="store_true",
                     help="deja que el planificador proponga chips (exige --team-id)")
+    ap.add_argument("--chip-planner", choices=("auto", "bellman", "heuristic"), default="auto",
+                    help="motor de timing de chips: auto usa Bellman si existe artefacto season-value")
+    ap.add_argument("--season-value-artifact",
+                    help="ruta opcional al JSON mova-season-value-shadow-v1 para Bellman")
     ap.add_argument("--lookahead", type=int, default=6,
                     help="jornadas de calendario que el planificador considera anunciadas")
     ap.add_argument("--dry-run", action="store_true",
@@ -588,6 +632,7 @@ def main() -> None:
                  horizon=args.horizon, top_k=args.top_k, time_limit=600,
                  chip_policy="planner" if args.chips else "none",
                  structure_lookahead=args.lookahead,
+                 transfer_penalty=1.0 if str(args.version).startswith("2.") else 0.0,
                  max_hits=0 if args.delivery_scope else 2,
                  current_transfer_limit=0 if args.delivery_scope else None)
 
@@ -616,8 +661,18 @@ def main() -> None:
     veredicto = None
     if args.chips:
         solo = _planner_chips(estado, research)
-        pcfg = PlannerConfig(enabled=True, structure_lookahead=args.lookahead, solo=solo)
-        veredicto = plan(estado, matriz, optimizer_config(cfg, len(matriz)), pcfg)
+        ocfg_chip = optimizer_config(cfg, len(matriz))
+        sv_model = _load_season_value_model(
+            args.season,
+            planner_mode=getattr(args, "chip_planner", "auto"),
+            explicit_path=getattr(args, "season_value_artifact", None),
+        )
+        if sv_model is not None:
+            from mova_fpl.engine.season_value import plan_season_value
+            veredicto = plan_season_value(estado, matriz, ocfg_chip, sv_model, solo=solo)
+        else:
+            pcfg = PlannerConfig(enabled=True, structure_lookahead=args.lookahead, solo=solo)
+            veredicto = plan(estado, matriz, ocfg_chip, pcfg)
         print(f"      {veredicto.as_note()}")
         chip = veredicto.chip
         if chip and chip not in solo and solo:  # defensa: jamas un chip vetado
