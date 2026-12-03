@@ -64,7 +64,7 @@ def validate_bundle(boot: dict, fixtures: list, entry: dict, history: dict,
 
 
 def collect(config, store, run_id: str, *, now: datetime | None = None) -> SourceOutput:
-    observed_at = (now or datetime.now(timezone.utc)).isoformat(timespec="milliseconds")
+    started_at = (now or datetime.now(timezone.utc)).isoformat(timespec="milliseconds")
     raw = {
         "bootstrap-static.json": fetch_bootstrap(),
         "fixtures.json": fetch_fixtures(),
@@ -96,6 +96,11 @@ def collect(config, store, run_id: str, *, now: datetime | None = None) -> Sourc
         raw[name] = fetch_event_live(gw)
         live_events[gw] = json.loads(raw[name])
 
+    # Sello causal de recepción: el instante de observación se fija al completar
+    # las descargas para que una corrida que cruce el deadline quede excluida.
+    completed_at = (now or datetime.now(timezone.utc)).isoformat(timespec="milliseconds")
+    observed_at = completed_at
+
     quality, checks = validate_bundle(boot, fixtures, entry, history, config.team_id)
     payload_sha = sha256_bytes(b"\n".join(raw[name] for name in sorted(raw)))
     stamp = observed_at.replace("-", "").replace(":", "").replace("+00:00", "Z")
@@ -104,7 +109,8 @@ def collect(config, store, run_id: str, *, now: datetime | None = None) -> Sourc
         write_atomic(directory / name, payload)
     manifest = {
         "schema": "mova-data-source-v1", "source": "fpl_official",
-        "season": config.season, "observed_at": observed_at,
+        "season": config.season, "started_at": started_at,
+        "completed_at": completed_at, "observed_at": observed_at,
         "team_id": config.team_id, "method": "GET",
         "endpoints": [FPL_BOOTSTRAP_URL, FPL_FIXTURES_URL,
                       FPL_EVENT_LIVE_URL.format(gw="{gw}")],

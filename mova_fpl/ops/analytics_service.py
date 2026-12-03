@@ -42,7 +42,8 @@ class AnalyticsService:
 
     def run(self, action: str = "run", *, now: datetime | None = None,
             actor: str | None = None, reason: str | None = None,
-            idempotency_key: str | None = None) -> dict:
+            idempotency_key: str | None = None,
+            with_legacy_closeout: bool = False) -> dict:
         if action not in {"run", "project", "reconcile"}:
             raise ValueError(f"acción analytics inválida: {action}")
         audit_values = (actor, reason, idempotency_key)
@@ -78,18 +79,65 @@ class AnalyticsService:
             harness = Harness(self.db, job_id, correlation_id=correlation_id)
             try:
                 harness.call("postgres_analytics_migrate", lambda: postgres_migrate(self.config))
-                result = {"status": "completed", "action": action}
+                result: dict = {"status": "completed", "action": action, "phases": {}}
+                phase_errors: dict[str, Exception] = {}
+
                 if action in {"run", "project"}:
-                    result["projection"] = harness.call(
-                        "analytics_project", lambda: self.project(current)
-                    )
+                    try:
+                        proj = harness.call(
+                            "analytics_project", lambda: self.project(current)
+                        )
+                        result["projection"] = proj
+                        result["phases"]["project"] = proj.get("status", "completed")
+                        if proj.get("status") in {"completed", "reused"}:
+                            self.db.resolve_incidents(
+                                "Analytics projection MOVA falló",
+                                resolution=f"proyección recuperada por {job_id} (GW{proj.get('gw')})",
+                                actor=actor or "mova-analytics",
+                            )
+                    except Exception as exc:
+                        phase_errors["project"] = exc
+                        result["projection"] = {
+                            "status": "failed",
+                            "error_code": type(exc).__name__,
+                            "error": str(exc)[:1000],
+                        }
+                        result["phases"]["project"] = "failed"
+                        self.db.open_incident_once(
+                            "P2", "Analytics projection MOVA falló",
+                            correlation_id=correlation_id, job_id=job_id,
+                            detail={"error_code": type(exc).__name__,
+                                    "error": str(exc)[:1000]},
+                        )
+
                 if action in {"run", "reconcile"}:
-                    result["reconciliation"] = harness.call(
-                        "analytics_reconcile", self.reconcile
-                    )
+                    try:
+                        rec = harness.call("analytics_reconcile", self.reconcile)
+                        result["reconciliation"] = rec
+                        result["phases"]["reconcile"] = rec.get("status", "completed")
+                        self.db.resolve_incidents(
+                            "Analytics reconcile MOVA falló",
+                            resolution=f"reconciliación recuperada por {job_id}",
+                            actor=actor or "mova-analytics",
+                        )
+                    except Exception as exc:
+                        phase_errors["reconcile"] = exc
+                        result["reconciliation"] = {
+                            "status": "failed",
+                            "error_code": type(exc).__name__,
+                            "error": str(exc)[:1000],
+                        }
+                        result["phases"]["reconcile"] = "failed"
+                        self.db.open_incident_once(
+                            "P2", "Analytics reconcile MOVA falló",
+                            correlation_id=correlation_id, job_id=job_id,
+                            detail={"error_code": type(exc).__name__,
+                                    "error": str(exc)[:1000]},
+                        )
+
                 state = self.store.status()
                 state["last_run"] = result
-                if action in {"run", "reconcile"}:
+                if with_legacy_closeout and action in {"run", "reconcile"} and "reconcile" not in phase_errors:
                     from mova_fpl.ops.review import GameweekReviewService
 
                     settlement_service = GameweekReviewService(self.config, self.db)
@@ -156,7 +204,30 @@ class AnalyticsService:
                                         "retry_exhausted": causal.get("retry_exhausted", False)},
                             )
                         result["causal_reviews"].append(causal)
-                state['last_run'] = result
+                elif action in {"run", "reconcile"}:
+                    result["autonomous_closeouts"] = []
+                    result["causal_reviews"] = []
+
+                if phase_errors:
+                    result["status"] = (
+                        "partial_failure" if len(phase_errors) < len(result["phases"])
+                        else "failed"
+                    )
+                    state["last_run"] = result
+                    publish_status(self.config, state)
+                    result["analytics_status"] = state["status"]
+                    first_phase, first_exc = next(iter(phase_errors.items()))
+                    self.db.finish_job(
+                        job_id, "failed",
+                        error_code=type(first_exc).__name__,
+                        error_detail=f"{first_phase}: {first_exc}"[:2000],
+                        metrics=result,
+                    )
+                    if action != "run" or len(phase_errors) == len(result["phases"]):
+                        raise first_exc
+                    return {"job_id": job_id, "correlation_id": correlation_id, **result}
+
+                state["last_run"] = result
                 publish_status(self.config, state)
                 result["analytics_status"] = state["status"]
                 self.db.finish_job(job_id, "completed", output_sha256=sha256_json(result),
@@ -177,8 +248,93 @@ class AnalyticsService:
                 )
                 raise
 
+    def _latest_fpl_artifact(self, as_of: datetime) -> dict | None:
+        try:
+            return self.store.latest_fpl_artifact(
+                season=self.config.season, as_of=as_of,
+            )
+        except TypeError:
+            return self.store.latest_fpl_artifact()
+
+    @staticmethod
+    def _parse_utc(value) -> datetime:
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    def _load_causal_from_data_service(
+        self, *, directory: Path, artifact: dict, boot: dict, gw: int,
+        as_of: datetime, deadline: datetime,
+    ) -> tuple[dict[int, dict], dict, dict]:
+        """Reconstruye el information set causal desde data-service (sin tick)."""
+        manifest_path = directory / "manifest.json"
+        artifact_manifest_sha = None
+        completed_at = self._parse_utc(artifact["observed_at"])
+        if manifest_path.is_file():
+            manifest_bytes = manifest_path.read_bytes()
+            artifact_manifest_sha = sha256_bytes(manifest_bytes)
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+            if manifest.get("completed_at"):
+                completed_at = self._parse_utc(manifest["completed_at"])
+            files_meta = manifest.get("files") or {}
+            for required_name in ("bootstrap-static.json", "fixtures.json"):
+                expected_sha = (files_meta.get(required_name) or {}).get("sha256")
+                if expected_sha:
+                    actual_sha = sha256_bytes((directory / required_name).read_bytes())
+                    if actual_sha != expected_sha:
+                        raise ValueError(
+                            f"archivo {required_name} alterado respecto a manifest.json"
+                        )
+        if completed_at > as_of or completed_at >= deadline:
+            raise ValueError(
+                f"artefacto FPL fuera del corte predeadline (completed_at={completed_at.isoformat()})"
+            )
+
+        settled_gws = sorted(
+            int(item["id"]) for item in boot.get("events", [])
+            if int(item["id"]) < gw and item.get("data_checked")
+        )
+        event_history: dict[int, dict] = {}
+        event_provenance: dict[str, dict] = {}
+        if settled_gws and hasattr(self.store, "settled_event_history"):
+            event_history, event_provenance = self.store.settled_event_history(
+                self.config.season, settled_gws, as_of=as_of,
+            )
+        for past_gw in settled_gws:
+            if past_gw in event_history:
+                continue
+            live_file = directory / f"event-live-gw{past_gw:02d}.json"
+            if live_file.is_file():
+                raw_bytes = live_file.read_bytes()
+                event_history[past_gw] = json.loads(raw_bytes.decode("utf-8"))
+                event_provenance[str(past_gw)] = {
+                    "artifact_id": artifact["artifact_id"],
+                    "observed_at": completed_at.isoformat(),
+                    "sha256": sha256_bytes(raw_bytes),
+                }
+        missing_settled = [past_gw for past_gw in settled_gws if past_gw not in event_history]
+        if missing_settled:
+            raise FileNotFoundError(
+                f"faltan event-live asentados en data-service para {self.config.season} "
+                f"GWs {missing_settled}"
+            )
+        history_input = {
+            "source": "data_service_causal",
+            "artifact_id": artifact["artifact_id"],
+            "completed_at": completed_at.isoformat(),
+            "as_of": as_of.isoformat(),
+            "manifest_sha256": artifact_manifest_sha,
+            "payload_sha256": artifact.get("payload_sha256"),
+            "settled_gws": sorted(event_history),
+            "event_artifacts": event_provenance,
+            "element_summaries": [],
+        }
+        return event_history, {}, history_input
+
     def project(self, now: datetime) -> dict:
-        artifact = self.store.latest_fpl_artifact()
+        artifact = self._latest_fpl_artifact(now)
         if not artifact:
             return {"status": "skipped", "reason": "no_fpl_artifact"}
         directory = Path(artifact["artifact_path"])
@@ -191,50 +347,51 @@ class AnalyticsService:
         if not event:
             return {"status": "skipped", "reason": "season_complete"}
         gw, cutoff = int(event["id"]), event["deadline_time"]
-        deadline = datetime.fromisoformat(cutoff.replace("Z", "+00:00"))
-        observed = artifact["observed_at"]
-        if observed.tzinfo is None:
-            observed = observed.replace(tzinfo=timezone.utc)
+        deadline = self._parse_utc(cutoff)
+        observed = self._parse_utc(artifact["observed_at"])
         if now >= deadline or observed >= deadline:
             return {"status": "skipped", "reason": "deadline_closed", "gw": gw}
 
-        # La proyección productiva comparte exactamente el snapshot causal que
-        # usa el tick. El artifact del data service conserva el FK/mercado; el
-        # snapshot SQLite aporta el information set sellado y reproducible con
-        # todas las jornadas actuales ya cerradas.
+        as_of = min(now, deadline)
         source_snapshot = self.db.latest_snapshot_for_event(self.config.season, gw)
-        if not source_snapshot:
-            raise FileNotFoundError(
-                f"sin snapshot causal fpl_official para {self.config.season} GW{gw}"
+        use_legacy_snapshot = False
+        if source_snapshot:
+            snap_observed = self._parse_utc(source_snapshot["captured_at"])
+            if snap_observed <= as_of and snap_observed < deadline and snap_observed >= observed:
+                use_legacy_snapshot = True
+
+        if use_legacy_snapshot:
+            source_directory = Path(source_snapshot["artifact_path"])
+            manifest_path = source_directory / "manifest.json"
+            if not manifest_path.is_file():
+                raise FileNotFoundError("snapshot causal sin manifest.json")
+            manifest_sha = sha256_bytes(manifest_path.read_bytes())
+            if manifest_sha != source_snapshot["manifest_sha256"]:
+                raise ValueError("manifest del snapshot causal alterado o corrupto")
+            boot, fixtures, source_manifest = load_snapshot(source_directory)
+            if (source_manifest.get("season") != self.config.season
+                    or int(source_manifest.get("gw", -1)) != gw):
+                raise ValueError("snapshot causal no corresponde a temporada/GW objetivo")
+            event_history = load_event_history(source_directory, boot, gw)
+            element_summaries = load_element_summaries(
+                source_directory, boot, fixtures, event_history,
             )
-        source_directory = Path(source_snapshot["artifact_path"])
-        manifest_path = source_directory / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError("snapshot causal sin manifest.json")
-        manifest_sha = sha256_bytes(manifest_path.read_bytes())
-        if manifest_sha != source_snapshot["manifest_sha256"]:
-            raise ValueError("manifest del snapshot causal alterado o corrupto")
-        boot, fixtures, source_manifest = load_snapshot(source_directory)
-        if (source_manifest.get("season") != self.config.season
-                or int(source_manifest.get("gw", -1)) != gw):
-            raise ValueError("snapshot causal no corresponde a temporada/GW objetivo")
-        source_observed = datetime.fromisoformat(
-            str(source_snapshot["captured_at"]).replace("Z", "+00:00")
-        )
-        if source_observed > now or source_observed >= deadline:
-            raise ValueError("snapshot causal fuera del corte predeadline")
-        event_history = load_event_history(source_directory, boot, gw)
-        element_summaries = load_element_summaries(
-            source_directory, boot, fixtures, event_history,
-        )
-        history_input = {
-            "snapshot_id": source_snapshot["snapshot_id"],
-            "captured_at": source_snapshot["captured_at"],
-            "manifest_sha256": manifest_sha,
-            "payload_sha256": source_snapshot["payload_sha256"],
-            "settled_gws": sorted(event_history),
-            "element_summaries": sorted(element_summaries),
-        }
+            history_input = {
+                "source": "legacy_tick_snapshot",
+                "snapshot_id": source_snapshot["snapshot_id"],
+                "captured_at": source_snapshot["captured_at"],
+                "manifest_sha256": manifest_sha,
+                "payload_sha256": source_snapshot["payload_sha256"],
+                "settled_gws": sorted(event_history),
+                "element_summaries": sorted(element_summaries),
+            }
+        else:
+            event_history, element_summaries, history_input = (
+                self._load_causal_from_data_service(
+                    directory=directory, artifact=artifact, boot=boot,
+                    gw=gw, as_of=as_of, deadline=deadline,
+                )
+            )
 
         from mova_fpl.ops.model_release import (
             resolve_active_model_bundle, verify_model_bundle,

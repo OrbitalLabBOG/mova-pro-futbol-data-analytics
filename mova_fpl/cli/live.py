@@ -143,12 +143,25 @@ def _planner_chips(state, research) -> frozenset:
     return frozenset(disponibles) or frozenset({"__ninguno__"})
 
 
-def _load_season_value_model(season: str, *, planner_mode: str = "auto",
-                             explicit_path: str | None = None):
-    """Carga SeasonValueModel (Bellman) si esta disponible y es causal para `season`."""
-    if planner_mode == "heuristic":
-        return None
+def _load_season_value_with_provenance(
+    season: str, *, planner_mode: str = "auto", explicit_path: str | None = None,
+) -> tuple[object | None, dict]:
+    """Carga SeasonValueModel (Bellman) con trazabilidad completa de artefacto y fallback."""
     import os
+
+    base_prov = {
+        "requested_mode": planner_mode,
+        "planner_effective": "heuristic",
+        "artifact_path": None,
+        "artifact_sha256": None,
+        "selected_for_execution": None,
+        "artifact_models": None,
+        "fallback_reason": None,
+    }
+    if planner_mode == "heuristic":
+        base_prov["fallback_reason"] = "explicit_heuristic_mode"
+        return None, base_prov
+
     candidates = []
     if explicit_path:
         candidates.append(Path(explicit_path))
@@ -157,30 +170,57 @@ def _load_season_value_model(season: str, *, planner_mode: str = "auto",
         if art_root:
             candidates.append(Path(art_root) / "strategy" / "season-value-1.0.0.json")
         candidates.append(Path("/var/lib/mova-fpl/artifacts/strategy/season-value-1.0.0.json"))
+
+    last_reason = "artifact_not_found"
     for path in candidates:
         if not path.is_file():
             continue
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_bytes = path.read_bytes()
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            payload = json.loads(raw_bytes.decode("utf-8"))
             raw = payload.get("season_value") if isinstance(payload, dict) else None
             if not isinstance(raw, dict) or not raw.get("samples"):
+                last_reason = "missing_season_value_samples"
                 continue
             train_seasons = (raw.get("metadata") or {}).get("train_seasons") or []
             if any(str(s) >= str(season) for s in train_seasons):
+                last_reason = "non_causal_train_season"
                 continue
             from mova_fpl.engine.season_value import SeasonValueModel
-            return SeasonValueModel(
+            model = SeasonValueModel(
                 version=str(raw.get("version", "1.0.0")),
                 samples=list(raw["samples"]),
                 metadata=dict(raw.get("metadata") or {}),
             )
-        except Exception:
+            return model, {
+                "requested_mode": planner_mode,
+                "planner_effective": "bellman",
+                "artifact_path": str(path),
+                "artifact_sha256": sha,
+                "selected_for_execution": payload.get("selected_for_execution"),
+                "artifact_models": payload.get("models"),
+                "season_value_version": model.version,
+                "fallback_reason": None,
+            }
+        except Exception as exc:
             if planner_mode == "bellman":
                 raise
-            return None
+            last_reason = f"load_error:{type(exc).__name__}"
+            return None, {**base_prov, "artifact_path": str(path), "fallback_reason": last_reason}
+
     if planner_mode == "bellman":
         raise FileNotFoundError("no se encontro artefacto season-value para --chip-planner bellman")
-    return None
+    return None, {**base_prov, "fallback_reason": last_reason}
+
+
+def _load_season_value_model(season: str, *, planner_mode: str = "auto",
+                             explicit_path: str | None = None):
+    """Carga SeasonValueModel (Bellman) si esta disponible y es causal para `season`."""
+    model, _ = _load_season_value_with_provenance(
+        season, planner_mode=planner_mode, explicit_path=explicit_path,
+    )
+    return model
 
 
 def _do_nothing_decision(state: State, picks: tuple[dict, ...]):
@@ -627,7 +667,6 @@ def main() -> None:
 
     print(f"[4/5] Optimizando (politica {args.policy}, horizonte {args.horizon})...")
     rules_mod = get_rules(args.season)
-    matriz = build_xp_matrix(candidatos, calendario, args.gw, tope - args.gw + 1)
     cfg = Config(policy=args.policy, projector="points", model_version=args.version,
                  horizon=args.horizon, top_k=args.top_k, time_limit=600,
                  chip_policy="planner" if args.chips else "none",
@@ -636,11 +675,30 @@ def main() -> None:
                  max_hits=0 if args.delivery_scope else 2,
                  current_transfer_limit=0 if args.delivery_scope else None)
 
+    fixture_sched = live.fixture_schedule(fx, boot, args.gw, tope)
+    horizon_sd = None
+    horizon_projection_mode = "fallback_repeated"
+    if not fixture_sched.empty and hasattr(modelos["points"], "prepare_history"):
+        from mova_fpl.engine.projection import fixture_horizon_projection
+
+        fproj = fixture_horizon_projection(
+            history=historia, roster=roster, modelos=modelos,
+            season=args.season, gw=args.gw, horizon=tope - args.gw + 1,
+            decay=cfg.decay, schedule=fixture_sched,
+            disponibilidad=roster["disponibilidad"].to_numpy(),
+        )
+        matriz = fproj.horizon_xp
+        horizon_sd = fproj.horizon_sd
+        horizon_projection_mode = "fixture_by_fixture"
+    else:
+        matriz = build_xp_matrix(candidatos, calendario, args.gw, tope - args.gw + 1)
+
     equipo = _estado_equipo(args, boot, roster, rules_mod.SQUAD)
     base_state = State(
         season=args.season, gw=args.gw, candidates=candidatos,
         squad=equipo["squad"], free_transfers=equipo["free_transfers"],
         bank=equipo["bank"], rules=rules_mod.SQUAD, horizon_xp=matriz,
+        horizon_sd=horizon_sd,
         chips=rules_mod.CHIPS if args.chips else None,
         chips_used=equipo["chips_used"],
         schedule=live.team_schedule(fx, boot, args.gw,
@@ -659,10 +717,12 @@ def main() -> None:
     estado = base_state
 
     veredicto = None
+    planner_provenance = None
+    bb_vs_hold = None
     if args.chips:
         solo = _planner_chips(estado, research)
         ocfg_chip = optimizer_config(cfg, len(matriz))
-        sv_model = _load_season_value_model(
+        sv_model, planner_provenance = _load_season_value_with_provenance(
             args.season,
             planner_mode=getattr(args, "chip_planner", "auto"),
             explicit_path=getattr(args, "season_value_artifact", None),
@@ -674,6 +734,17 @@ def main() -> None:
             pcfg = PlannerConfig(enabled=True, structure_lookahead=args.lookahead, solo=solo)
             veredicto = plan(estado, matriz, ocfg_chip, pcfg)
         print(f"      {veredicto.as_note()}")
+        if "bench_boost" in estado.chips_available(args.gw):
+            from mova_fpl.engine.chip_compare import compare_bench_boost
+            p60_map = (
+                dict(zip(desglose["element"].astype(int), desglose["p_60"].astype(float)))
+                if "p_60" in desglose.columns else {}
+            )
+            bb_vs_hold = compare_bench_boost(
+                estado, matriz, ocfg_chip,
+                p60_by_element=p60_map,
+                state_verified=bool(args.private_team_state),
+            )
         chip = veredicto.chip
         if chip and chip not in solo and solo:  # defensa: jamas un chip vetado
             chip = None
@@ -758,6 +829,7 @@ def main() -> None:
                 "delivery_scope": args.delivery_scope,
                 "policy": args.policy,
                 "horizon": args.horizon,
+                "horizon_projection_mode": horizon_projection_mode,
                 "points_model_version": args.version,
                 "minutes_model_version": args.minutes_version,
                 "history_state": args.history_state,
@@ -765,6 +837,19 @@ def main() -> None:
                 "current_history": current_quality,
                 "git_sha": git_sha(),
             },
+            "chip_planner": planner_provenance,
+            "chip_verdict": (
+                {
+                    "gw": veredicto.gw,
+                    "chip": veredicto.chip,
+                    "value": round(float(veredicto.value), 2),
+                    "threshold": round(float(veredicto.threshold), 2),
+                    "reason": veredicto.reason,
+                    "candidates": {k: round(float(v), 2) for k, v in veredicto.candidates.items()},
+                    "evidence": veredicto.evidence,
+                } if veredicto is not None else None
+            ),
+            "bb_vs_hold": bb_vs_hold,
             "report_artifact": {"path": str(destino), "sha256": report_sha},
         }
         if research is not None:

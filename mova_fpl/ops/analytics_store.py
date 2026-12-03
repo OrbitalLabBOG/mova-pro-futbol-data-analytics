@@ -22,12 +22,82 @@ class AnalyticsStore:
     def __init__(self, config):
         self.config = config
 
-    def latest_fpl_artifact(self) -> dict | None:
+    def latest_fpl_artifact(self, *, season: str | None = None,
+                            as_of: datetime | None = None) -> dict | None:
+        clauses = ["source_name='fpl_official'", "quality_status='valid'"]
+        params: list = []
+        if season is not None:
+            clauses.append("season=%s")
+            params.append(season)
+        if as_of is not None:
+            clauses.append("observed_at<=%s")
+            params.append(as_of)
+        sql = (
+            "select * from raw.source_artifacts where "
+            + " and ".join(clauses)
+            + " order by observed_at desc limit 1"
+        )
         with connect(self.config, autocommit=True) as con:
-            return con.execute(
-                "select * from raw.source_artifacts where source_name='fpl_official' "
-                "order by observed_at desc limit 1"
-            ).fetchone()
+            return con.execute(sql, tuple(params)).fetchone()
+
+    def settled_event_history(
+        self, season: str, settled_gws: list[int], *, as_of: datetime,
+    ) -> tuple[dict[int, dict], dict[str, dict]]:
+        """Reconstruye el historial cerrado por GW en el corte `as_of` desde PG.
+
+        Elige, por cada GW solicitada, el último `artifact_id` válido con
+        `observed_at <= as_of` y preserva `stats`, `explain` y `payload`.
+        """
+        from mova_fpl.ops.collector.contracts import sha256_bytes
+
+        history: dict[int, dict] = {}
+        provenance: dict[str, dict] = {}
+        if not settled_gws:
+            return history, provenance
+        with connect(self.config, autocommit=True) as con:
+            for gw in sorted(set(int(item) for item in settled_gws)):
+                chosen = con.execute(
+                    """select l.artifact_id, max(l.observed_at) as observed_at
+                    from analytics.fpl_event_live_observations l
+                    join raw.source_artifacts a on a.artifact_id=l.artifact_id
+                    where l.season=%s and l.event=%s and l.observed_at<=%s
+                      and a.quality_status='valid'
+                    group by l.artifact_id
+                    order by max(l.observed_at) desc limit 1""",
+                    (season, gw, as_of),
+                ).fetchone()
+                if not chosen:
+                    continue
+                rows = con.execute(
+                    """select element, stats, explain, payload
+                    from analytics.fpl_event_live_observations
+                    where artifact_id=%s and season=%s and event=%s
+                    order by element""",
+                    (chosen["artifact_id"], season, gw),
+                ).fetchall()
+                elements = []
+                for row in rows:
+                    item = row.get("payload")
+                    if isinstance(item, dict) and item.get("id") is not None:
+                        elements.append(item)
+                    else:
+                        elements.append({
+                            "id": int(row["element"]),
+                            "stats": row.get("stats") or {},
+                            "explain": row.get("explain") or [],
+                        })
+                if not elements:
+                    continue
+                doc = {"elements": elements}
+                history[gw] = doc
+                obs = chosen["observed_at"]
+                provenance[str(gw)] = {
+                    "artifact_id": chosen["artifact_id"],
+                    "observed_at": obs.isoformat() if hasattr(obs, "isoformat") else str(obs),
+                    "elements": len(elements),
+                    "sha256": sha256_bytes(canonical_bytes(doc)),
+                }
+        return history, provenance
 
     def market_context(self, *, fpl_artifact_id: str, season: str, gw: int,
                        as_of: datetime) -> dict:
@@ -304,23 +374,28 @@ class AnalyticsStore:
     def actual_frame(self, season: str, gw: int) -> tuple[pd.DataFrame, str | None, bool]:
         with connect(self.config, autocommit=True) as con:
             checked = con.execute(
-                """select data_checked from analytics.fpl_event_observations
+                """select data_checked, observed_at from analytics.fpl_event_observations
                 where season=%s and event_id=%s order by observed_at desc limit 1""",
                 (season, gw),
             ).fetchone()
+            is_checked = bool(checked and checked["data_checked"])
             artifact = con.execute(
-                """select artifact_id from analytics.fpl_event_live_observations
-                where season=%s and event=%s order by observed_at desc limit 1""",
+                """select l.artifact_id, max(l.observed_at) as observed_at
+                from analytics.fpl_event_live_observations l
+                join raw.source_artifacts a on a.artifact_id=l.artifact_id
+                where l.season=%s and l.event=%s and a.quality_status='valid'
+                group by l.artifact_id
+                order by max(l.observed_at) desc limit 1""",
                 (season, gw),
             ).fetchone()
             if not artifact:
-                return pd.DataFrame(), None, bool(checked and checked["data_checked"])
+                return pd.DataFrame(), None, is_checked
             rows = con.execute(
                 """select element,total_points,minutes,stats from
                 analytics.fpl_event_live_observations where artifact_id=%s and event=%s
                 order by element""", (artifact["artifact_id"], gw),
             ).fetchall()
-        return pd.DataFrame(rows), artifact["artifact_id"], bool(checked and checked["data_checked"])
+        return pd.DataFrame(rows), artifact["artifact_id"], bool(is_checked and len(rows) > 0)
 
     def reference_metrics(self, batch: dict, *, limit: int) -> list[dict]:
         with connect(self.config, autocommit=True) as con:
