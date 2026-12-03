@@ -151,4 +151,10 @@ def plan_season_value(state, xp_matrix, ocfg, model: SeasonValueModel, *,
         reason = (f"Bellman HOLD: Q(hold)={hold:.2f} supera todos los chips "
                   f"(mejor {best_c}={best_q:.2f}, faltan {hold - best_q:.2f} xP)")
     return ChipVerdict(state.gw, selected, float(values.get(selected, 0.)),
-                       round(threshold, 2), reason, values, extras.get(selected))
+                       round(threshold, 2), reason, values, extras.get(selected),
+                       evidence={
+                           "hold_value": round(hold, 4),
+                           "q_values": {k: round(float(v), 4) for k, v in qvals.items()},
+                           "model_version": model.version,
+                           "window": "window_1" if state.gw <= 19 else "window_2",
+                       })

@@ -67,6 +67,7 @@ class ChipVerdict:
     reason: str
     candidates: dict = field(default_factory=dict)   # chip -> valor estimado
     free_hit_plan: object = None                     # FreeHitPlan si aplica
+    evidence: dict = field(default_factory=dict)     # Q(hold), Q(chip), provenance
 
     def as_note(self) -> str:
         if self.chip is None:

@@ -58,13 +58,20 @@ def run(config: RuntimeConfig, db: OpsDB, *, now: datetime | None = None,
     con = db.connect(readonly=True)
     try:
         last = con.execute(
-            "SELECT occurred_at FROM audit_events WHERE event_type=? "
-            "ORDER BY occurred_at DESC LIMIT 1", (EVENT_TYPE,),
+            "SELECT occurred_at, payload_json FROM audit_events WHERE event_type=? "
+            "ORDER BY rowid DESC LIMIT 1", (EVENT_TYPE,),
         ).fetchone()
     finally:
         con.close()
     if last:
-        elapsed = (current - datetime.fromisoformat(last[0])).total_seconds()
+        last_ts = last[0]
+        try:
+            last_payload = json.loads(last[1] or "{}")
+            if last_payload.get("alert_at"):
+                last_ts = last_payload["alert_at"]
+        except (TypeError, ValueError):
+            pass
+        elapsed = (current - datetime.fromisoformat(last_ts)).total_seconds()
         if 0 <= elapsed < COOLDOWN_SECONDS:
             payload["suppressed"] = "cooldown"
             return payload
@@ -85,6 +92,7 @@ def run(config: RuntimeConfig, db: OpsDB, *, now: datetime | None = None,
         payload["sink_error"] = type(exc).__name__
         payload["alerted"] = True  # journal ya recibió el aviso
     db.append_audit(EVENT_TYPE, actor="mova-collector", severity="warning",
-                    payload={"reasons": result["reasons"],
+                    payload={"alert_at": current.isoformat(),
+                             "reasons": result["reasons"],
                              "disk_free_bytes": result["disk_free_bytes"]})
     return payload

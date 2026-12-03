@@ -66,7 +66,11 @@ def parser() -> argparse.ArgumentParser:
     data_commands.add_parser("coverage")
     analytics = commands.add_parser("analytics", help="proyección, scorecards y drift")
     analytics_commands = analytics.add_subparsers(dest="analytics_command", required=True)
-    analytics_commands.add_parser("run", help="proyecta y reconcilia jornadas cerradas")
+    analytics_run = analytics_commands.add_parser("run", help="proyecta y reconcilia jornadas cerradas")
+    analytics_run.add_argument(
+        "--with-legacy-closeout", action="store_true",
+        help="habilita closeout y causal review heredados del harness (off por defecto)",
+    )
     analytics_commands.add_parser("project", help="sella proyección pre-deadline")
     analytics_commands.add_parser("reconcile", help="evalúa GWs con data_checked")
     analytics_status = analytics_commands.add_parser("status", help="estado y scorecards")
@@ -863,9 +867,12 @@ def main(argv: list[str] | None = None) -> int:
                            :max(1, min(args.limit, 100))]}
         else:
             db = OpsDB(config.ops_db, minimum_version=config.sqlite_min_version)
-            payload = AnalyticsService(config, db).run(args.analytics_command)
+            payload = AnalyticsService(config, db).run(
+                args.analytics_command,
+                with_legacy_closeout=bool(getattr(args, "with_legacy_closeout", False)),
+            )
         print(json.dumps(payload, ensure_ascii=False, default=str))
-        return 2 if payload.get("status") in {"degraded", "alert"} else 0
+        return 2 if payload.get("status") in {"degraded", "alert", "partial_failure", "failed"} else 0
 
     if args.command == "model":
         from mova_fpl.ops.model_service import ModelOpsService
