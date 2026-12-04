@@ -32,6 +32,7 @@ class Tool:
     inputs: tuple[dict, ...] = field(default_factory=tuple)
     entrypoint: str = "mova"
     notes: str | None = None
+    tier: str = "core"
 
     def to_dict(self) -> dict:
         out = asdict(self)
@@ -149,6 +150,74 @@ TOOLS: tuple[Tool, ...] = (
     Tool("fpl-web-ops", (), "Aplica en fantasy.premierleague.com un plan ya aprobado por el "
          "owner y produce evidencia pre/post.", "write-fpl", None, entrypoint="skill",
          notes=".claude/skills/fpl-web-ops; solo con OK explícito de Julián"),
+    # --- Compatibilidad legacy / operador ADR-021-022 (tier="legacy") ---
+    Tool("cockpit", ("cockpit", "--json"), "Tablero read-only.", "read", "mova-cockpit-v1", tier="legacy"),
+    Tool("triage", ("triage", "--json"), "Paquete de diagnóstico de incidente.", "read", None,
+         inputs=({"name": "--incident-id", "type": "str"},), tier="legacy"),
+    Tool("data.status", ("data", "status"), "Frescura del data plane.", "read", None, tier="legacy"),
+    Tool("data.coverage", ("data", "coverage"), "Cobertura del data plane.", "read", None, tier="legacy"),
+    Tool("analytics.status", ("analytics", "status"), "Scorecards y proyecciones.", "read",
+         "mova-analytics-service-status-v1", tier="legacy"),
+    Tool("private_state.capture",
+         ("private-state", "capture", "--force", "--actor", "julian",
+          "--reason", "captura previa a la GW", "--idempotency-key", "private-state:gw14:1"),
+         "Captura on-demand del estado privado en el host (requiere browser VPS).",
+         "write-memory", "mova-private-capture-v1",
+         inputs=({"name": "--force", "type": "flag", "required": True}, *AUDIT), tier="legacy"),
+    Tool("incidents.close_obsolete",
+         ("incidents", "close-obsolete", "--actor", "julian",
+          "--reason", "harness retirado ADR-022", "--idempotency-key", "close-obsolete:1"),
+         "Cierra incidentes obsoletos del harness retirado.", "write-memory",
+         "mova-incident-cleanup-v1", inputs=({"name": "--dry-run", "type": "flag"}, *AUDIT), tier="legacy"),
+    Tool("execute.status", ("execute", "status"), "Planes, gates y recibos.", "read",
+         "mova-execution-status-v1", tier="legacy"),
+    Tool("execute.manual_package",
+         ("execute", "manual-package", "--gw", "14", "--approved-by", "julian",
+          "--approved-at", "2026-12-04T20:00:00Z", "--operations", "lineup,captaincy",
+          "--pre-state", "/var/lib/mova-fpl/artifacts/private-state/pre",
+          "--post-state", "/var/lib/mova-fpl/artifacts/private-state/post",
+          "--evidence", "/var/lib/mova-fpl/artifacts/manual/gw14-evidence.json",
+          "--rationale", "OK de Julián en chat"),
+         "Ensambla paquete manual v2 para record-manual.", "read",
+         "mova-fpl-manual-verified-execution-v2", tier="legacy"),
+    Tool("execute.record_manual",
+         ("execute", "record-manual", "--package", "/tmp/p.json",
+          "--actor", "julian", "--reason", "gw14", "--idempotency-key", "manual-verified:gw14:1"),
+         "Registra una ejecución humana ya verificada.", "write-memory", None,
+         inputs=({"name": "--package", "required": True}, *AUDIT), tier="legacy"),
+    Tool("review.status", ("review", "status", "--gw", "13"), "Settlement y feedback.", "read",
+         None, inputs=(GW,), tier="legacy"),
+    Tool("review.settle_auto",
+         ("review", "settle-auto", "--gw", "13", "--actor", "julian",
+          "--reason", "cierre", "--idempotency-key", "settle:gw13"),
+         "Cierra una GW finished+data_checked (legacy).", "write-memory", None,
+         inputs=(GW, *AUDIT), tier="legacy"),
+    Tool("review.auto",
+         ("review", "auto", "--gw", "13", "--actor", "julian",
+          "--reason", "causas", "--idempotency-key", "review:gw13"),
+         "Clasifica causas post-GW (legacy).", "write-memory", None,
+         inputs=(GW, *AUDIT), tier="legacy"),
+    Tool("review.gw",
+         ("review", "gw", "--package", "/tmp/review.json", "--actor", "julian",
+          "--reason", "cierre", "--idempotency-key", "review-gw:gw13"),
+         "Cierra una GW con package manual (legacy).", "write-memory", None,
+         inputs=({"name": "--package", "required": True}, *AUDIT), tier="legacy"),
+    Tool("improve.status", ("improve", "status", "--gw", "13"), "Lecciones y propuestas.",
+         "read", "mova-continuous-improvement-status-v1", tier="legacy"),
+    Tool("alerts.status", ("alerts", "status"), "Outbox sanitizado.", "read", None, tier="legacy"),
+    Tool("alerts.acknowledge",
+         ("alerts", "acknowledge", "--incident-id", "inc_x", "--actor", "julian",
+          "--reason", "visto"), "Reconoce un incidente.", "write-memory", None, tier="legacy"),
+    Tool("postgres.status", ("postgres", "status"), "Salud del store PostgreSQL.", "read", None, tier="legacy"),
+    Tool("postgres.verify", ("postgres", "verify"), "Revalida conteos y paridad.", "read", None, tier="legacy"),
+    Tool("strategy.status", ("strategy", "status"), "Manifiesto y memory_summary (legacy).", "read", None, tier="legacy"),
+    Tool("research.due", ("strategy", "research", "due"), "¿Toca research? (legacy).", "read", None, tier="legacy"),
+    Tool("research.enqueue",
+         ("strategy", "research", "enqueue", "--force", "--actor", "julian",
+          "--reason", "noticias", "--idempotency-key", "research:gw14:1"),
+         "Encola research on-demand (legacy).", "write-memory", None, inputs=AUDIT, tier="legacy"),
+    Tool("deliberate.status", ("strategy", "deliberate", "status"), "Estado deliberación (legacy).", "read", None, tier="legacy"),
+    Tool("deliberate.enqueue", ("strategy", "deliberate", "enqueue"), "Encola deliberación (legacy).", "write-memory", None, tier="legacy"),
 )
 
 
@@ -165,9 +234,10 @@ def catalog(operating_model: str | None = None) -> dict:
 
 
 def render(payload: dict) -> str:
-    lines = [f"MOVA tools · operating_model={payload['operating_model']}", ""]
-    width = max(len(tool["name"]) for tool in payload["tools"])
-    for tool in payload["tools"]:
+    lines = [f"MOVA tools (v2.2 core) · operating_model={payload['operating_model']}", ""]
+    core_tools = [t for t in payload["tools"] if t.get("tier", "core") == "core"]
+    width = max(len(tool["name"]) for tool in core_tools)
+    for tool in core_tools:
         command = " ".join(tool["command"]) or f"skill {tool['name']}"
         lines.append(f"{tool['name']:<{width}}  [{tool['side_effect']:<12}] {command}")
         lines.append(f"{'':<{width}}  {tool['summary']}")
