@@ -158,6 +158,243 @@ def _dc_score_matrix(home: float, away: float, rho: float = DIXON_COLES_RHO_V2, 
     matrix[0, 1] *= max(0.01, 1.0 + home * rho)
     matrix[1, 0] *= max(0.01, 1.0 + away * rho)
     matrix[1, 1] *= max(0.01, 1.0 - rho)
+    total = matrix.sum()
+    return matrix / total if total > 0 else matrix
+
+
+def infer_dc_lambdas_for_line(
+    p_1x2, p_over: float, line: float = 2.5, rho: float = DIXON_COLES_RHO_V2,
+) -> tuple[float, float, float]:
+    """Infiere (lam_h, lam_a, rmse) bajo Dixon-Coles para cualquier linea O/U publicada."""
+    target = np.asarray(p_1x2, dtype=float)
+    tilt = float(np.clip(target[0] - target[2], -0.8, 0.8))
+    x0 = np.array([max(0.2, line * (0.5 + 0.30 * tilt)), max(0.2, line * (0.5 - 0.30 * tilt))])
+    threshold = int(np.floor(float(line)))  # over 2.5 => total goals >= 3
+
+    def residual(x):
+        m = _dc_score_matrix(float(x[0]), float(x[1]), rho=rho)
+        p_h = float(np.tril(m, -1).sum())
+        p_d = float(np.trace(m))
+        p_a = float(np.triu(m, 1).sum())
+        g = np.arange(m.shape[0])
+        tot = g[:, None] + g[None, :]
+        p_ov = float(m[tot > threshold].sum())
+        return np.array([p_h - target[0], p_d - target[1], p_a - target[2], p_ov - p_over])
+
+    fit = least_squares(
+        residual, np.clip(x0, 0.15, 4.8), bounds=(0.05, 5.5), xtol=1e-9, ftol=1e-9,
+    )
+    return float(fit.x[0]), float(fit.x[1]), float(np.sqrt(np.mean(residual(fit.x) ** 2)))
+
+
+def _aggregate_event_odds(
+    event_rows: list[dict], *, rho: float = DIXON_COLES_RHO_V2,
+) -> dict | None:
+    """Agrega cuotas de un evento usando power_devig por casa + Dixon-Coles multi-linea."""
+    if not event_rows:
+        return None
+    sample = event_rows[0]
+    home_canon = canonical_team(sample["home_team"])
+    away_canon = canonical_team(sample["away_team"])
+    books: dict[str, list[dict]] = {}
+    for row in event_rows:
+        books.setdefault(str(row["bookmaker_key"]), []).append(row)
+
+    h2h_probs: list[np.ndarray] = []
+    totals_by_line: dict[float, list[float]] = {}
+    per_book_lams: list[tuple[float, float]] = []
+
+    for rows in books.values():
+        h2h = {
+            canonical_team(item["outcome_name"]): float(item["price"])
+            for item in rows
+            if item["market_key"] == "h2h" and float(item["price"]) > 1.0
+        }
+        draw = h2h.get("draw")
+        book_p1x2 = None
+        if home_canon in h2h and away_canon in h2h and draw:
+            book_p1x2 = power_devig([h2h[home_canon], draw, h2h[away_canon]])
+            h2h_probs.append(book_p1x2)
+
+        by_pt: dict[float, dict[str, float]] = {}
+        for item in rows:
+            if item["market_key"] == "totals" and item.get("point") is not None and float(item["price"]) > 1.0:
+                pt = round(float(item["point"]), 2)
+                by_pt.setdefault(pt, {})[str(item["outcome_name"]).lower()] = float(item["price"])
+        best_pt = None
+        if 2.5 in by_pt and "over" in by_pt[2.5] and "under" in by_pt[2.5]:
+            best_pt = 2.5
+        else:
+            valid_pts = [pt for pt, vals in by_pt.items() if "over" in vals and "under" in vals]
+            if valid_pts:
+                best_pt = min(valid_pts, key=lambda pt: abs(pt - 2.5))
+        if best_pt is not None:
+            p_ov = float(power_devig([by_pt[best_pt]["over"], by_pt[best_pt]["under"]])[0])
+            totals_by_line.setdefault(best_pt, []).append(p_ov)
+            if book_p1x2 is not None and abs(best_pt - 2.5) < 0.01:
+                lh_b, la_b, _ = infer_dc_lambdas_for_line(book_p1x2, p_ov, line=best_pt, rho=rho)
+                per_book_lams.append((lh_b, la_b))
+
+    if not h2h_probs or not totals_by_line:
+        return {
+            "books_h2h": len(h2h_probs),
+            "books_totals": sum(len(v) for v in totals_by_line.values()),
+            "eligible": False,
+            "reason": "missing_h2h_or_totals",
+        }
+    chosen_line = 2.5 if 2.5 in totals_by_line else max(totals_by_line, key=lambda pt: len(totals_by_line[pt]))
+    p_1x2 = np.mean(h2h_probs, axis=0)
+    p_over = float(np.mean(totals_by_line[chosen_line]))
+    lam_h, lam_a, fit_rmse = infer_dc_lambdas_for_line(p_1x2, p_over, line=chosen_line, rho=rho)
+    mat = _dc_score_matrix(lam_h, lam_a, rho=rho)
+    p_cs_h = float(mat[:, 0].sum())
+    p_cs_a = float(mat[0, :].sum())
+    p_2plus_h = float(mat[2:, :].sum())
+    p_2plus_a = float(mat[:, 2:].sum())
+    iqr_h = float(np.subtract(*np.percentile([x[0] for x in per_book_lams], [75, 25]))) if len(per_book_lams) >= 4 else 0.0
+    iqr_a = float(np.subtract(*np.percentile([x[1] for x in per_book_lams], [75, 25]))) if len(per_book_lams) >= 4 else 0.0
+    return {
+        "books_h2h": len(h2h_probs),
+        "books_totals": len(totals_by_line[chosen_line]),
+        "totals_line": chosen_line,
+        "lam_h_mkt": round(lam_h, 4),
+        "lam_a_mkt": round(lam_a, 4),
+        "p_cs_h_mkt": round(p_cs_h, 4),
+        "p_cs_a_mkt": round(p_cs_a, 4),
+        "p_2plus_h": round(p_2plus_h, 4),
+        "p_2plus_a": round(p_2plus_a, 4),
+        "p_home": round(float(p_1x2[0]), 4),
+        "p_draw": round(float(p_1x2[1]), 4),
+        "p_away": round(float(p_1x2[2]), 4),
+        "iqr_lam": round(max(iqr_h, iqr_a), 4),
+        "fit_rmse": round(fit_rmse, 5),
+        "eligible": True,
+        "reason": None,
+    }
+
+
+def build_market_intel(
+    fixtures: list[dict],
+    latest_odds_rows: list[dict],
+    *,
+    open_odds_rows: list[dict] | None = None,
+    model_lambdas: dict[int, dict] | None = None,
+    min_books_h2h: int = 5,
+    min_books_totals: int = 3,
+    max_fit_rmse: float = 0.025,
+    gw: int | None = None,
+    season: str = "2026-27",
+) -> dict:
+    """Construye contrato `mova-market-intel-v1` con elegibilidad por fixture,
+    movimiento apertura->cierre y divergencias directas contra PointsModelV2."""
+    def _group_by_event(rows: list[dict]) -> dict[str, list[dict]]:
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["provider_event_id"]), []).append(row)
+        return grouped
+
+    latest_events = _group_by_event(latest_odds_rows)
+    open_events = _group_by_event(open_odds_rows or [])
+    model_map = model_lambdas or {}
+
+    def _match_event(fixture: dict, events_map: dict[str, list[dict]]) -> tuple[str | None, list[dict]]:
+        fk = pd.Timestamp(fixture["kickoff_time"])
+        fh = canonical_team(fixture["home_team"])
+        fa = canonical_team(fixture["away_team"])
+        matches = []
+        for eid, erows in events_map.items():
+            sample = erows[0]
+            if (
+                abs((pd.Timestamp(sample["commence_time"]) - fk).total_seconds()) <= 3600
+                and canonical_team(sample["home_team"]) == fh
+                and canonical_team(sample["away_team"]) == fa
+            ):
+                matches.append((eid, erows))
+        return matches[0] if len(matches) == 1 else (None, [])
+
+    eligible_list: list[dict] = []
+    ineligible_list: list[dict] = []
+
+    for fx in fixtures:
+        fid = int(fx["fixture"])
+        eid, erows = _match_event(fx, latest_events)
+        if not eid:
+            ineligible_list.append({
+                "fixture": fid, "home_team": fx["home_team"], "away_team": fx["away_team"],
+                "reason": "no_odds_event_matched",
+            })
+            continue
+        agg = _aggregate_event_odds(erows)
+        if not agg or not agg.get("eligible"):
+            ineligible_list.append({
+                "fixture": fid, "home_team": fx["home_team"], "away_team": fx["away_team"],
+                "reason": (agg or {}).get("reason", "incomplete_markets"),
+            })
+            continue
+        if agg["books_h2h"] < min_books_h2h or agg["books_totals"] < min_books_totals:
+            ineligible_list.append({
+                "fixture": fid, "home_team": fx["home_team"], "away_team": fx["away_team"],
+                "reason": f"low_bookmakers(h2h={agg['books_h2h']},totals={agg['books_totals']})",
+            })
+            continue
+        if agg["fit_rmse"] > max_fit_rmse:
+            ineligible_list.append({
+                "fixture": fid, "home_team": fx["home_team"], "away_team": fx["away_team"],
+                "reason": f"high_fit_rmse({agg['fit_rmse']:.4f})",
+            })
+            continue
+
+        # Movimiento apertura -> ultimo snapshot
+        delta_open_h = None
+        delta_open_a = None
+        if eid in open_events:
+            open_agg = _aggregate_event_odds(open_events[eid])
+            if open_agg and open_agg.get("eligible"):
+                delta_open_h = round(agg["lam_h_mkt"] - open_agg["lam_h_mkt"], 4)
+                delta_open_a = round(agg["lam_a_mkt"] - open_agg["lam_a_mkt"], 4)
+
+        # Contraste directo contra PointsModelV2 si esta disponible
+        v2 = model_map.get(fid)
+        d_lam_h = d_lam_a = d_cs_h = d_cs_a = None
+        div_flag = False
+        if v2:
+            d_lam_h = round(agg["lam_h_mkt"] - float(v2["lam_h_v2"]), 4)
+            d_lam_a = round(agg["lam_a_mkt"] - float(v2["lam_a_v2"]), 4)
+            d_cs_h = round(agg["p_cs_h_mkt"] - float(v2["p_cs_h_v2"]), 4)
+            d_cs_a = round(agg["p_cs_a_mkt"] - float(v2["p_cs_a_v2"]), 4)
+            div_flag = bool(
+                max(abs(d_cs_h), abs(d_cs_a)) >= 0.06
+                or max(abs(d_lam_h), abs(d_lam_a)) >= 0.25
+            )
+
+        eligible_list.append({
+            "fixture": fid,
+            "kickoff_time": str(fx["kickoff_time"]),
+            "home_team": fx["home_team"],
+            "away_team": fx["away_team"],
+            **{k: v for k, v in agg.items() if k not in {"eligible", "reason"}},
+            "delta_lam_h_open_to_latest": delta_open_h,
+            "delta_lam_a_open_to_latest": delta_open_a,
+            "delta_lam_h_mkt_minus_v2": d_lam_h,
+            "delta_lam_a_mkt_minus_v2": d_lam_a,
+            "delta_cs_h_mkt_minus_v2": d_cs_h,
+            "delta_cs_a_mkt_minus_v2": d_cs_a,
+            "divergence_flag": div_flag,
+        })
+
+    eligible_list.sort(key=lambda item: (-max(item["p_cs_h_mkt"], item["p_cs_a_mkt"]), item["fixture"]))
+    return {
+        "schema": "mova-market-intel-v1",
+        "season": season,
+        "gw": gw,
+        "coverage": {
+            "fixtures_total": len(fixtures),
+            "eligible_fixtures": len(eligible_list),
+            "coverage_ratio": round(len(eligible_list) / len(fixtures), 4) if fixtures else 0.0,
+            "ineligible_fixtures": ineligible_list,
+        },
+        "fixtures": eligible_list,
+    }
     return matrix / matrix.sum()
 
 

@@ -452,6 +452,37 @@ def parser() -> argparse.ArgumentParser:
     note_list.add_argument("--limit", type=int, default=200)
     note_list.add_argument("--json", action="store_true", dest="as_json",
                            help="salida JSON (ya es el formato por defecto)")
+    ev = commands.add_parser("eval", help="auditoria dual post-GW (modelo vs manager)")
+    ev_commands = ev.add_subparsers(dest="eval_command", required=True)
+    ev_gw = ev_commands.add_parser("gw", help="evalua calibracion v2 y decisiones/fichajes de una GW")
+    ev_gw.add_argument("--gw", type=int, required=True)
+    ev_gw.add_argument("--season")
+    ev_gw.add_argument("--json", action="store_true", dest="as_json")
+
+    mkt = commands.add_parser("market", help="inteligencia de cuotas, movimiento y divergencia vs v2")
+    mkt.add_argument("--gw", type=int, required=True)
+    mkt.add_argument("--season")
+    mkt.add_argument("--min-books", type=int, default=5)
+    mkt.add_argument("--json", action="store_true", dest="as_json")
+
+    sct = commands.add_parser("scout", help="radar multi-GW de jugadores, reemplazos y rol L5")
+    sct.add_argument("--gw", type=int, required=True)
+    sct.add_argument("--season")
+    sct.add_argument("--horizon", type=int, default=4)
+    sct.add_argument("--pos", choices=("GKP", "DEF", "MID", "FWD"))
+    sct.add_argument("--max-price", type=float)
+    sct.add_argument("--replace", help="element id o nombre del jugador saliente")
+    sct.add_argument("--private-state-path", help="directorio private-state sellado")
+    sct.add_argument("--top", type=int, default=20)
+    sct.add_argument("--json", action="store_true", dest="as_json")
+
+    chp = commands.add_parser("chips", help="matriz determinista de ventana y asignacion optima de chips")
+    chp.add_argument("--gw", type=int, required=True)
+    chp.add_argument("--season")
+    chp.add_argument("--lookahead", type=int, default=6)
+    chp.add_argument("--private-state-path", help="directorio private-state sellado")
+    chp.add_argument("--json", action="store_true", dest="as_json")
+
     status = commands.add_parser("status", help="estado operativo consolidado")
     status.add_argument("--json", action="store_true", dest="as_json")
     cockpit = commands.add_parser(
@@ -764,6 +795,68 @@ def main(argv: list[str] | None = None) -> int:
             payload["private_state_capture"] = capture_result
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
               if args.as_json else render_week_brief(payload), end="" if not args.as_json else "\n")
+        return 0
+
+    if args.command == "eval":
+        from mova_fpl.analytics.tool_runner import run_eval_gw_tool
+        from mova_fpl.ops.analytics_store import AnalyticsStore
+
+        config.validate_postgres()
+        db = OpsDB(config.ops_db, minimum_version=config.sqlite_min_version)
+        payload = run_eval_gw_tool(
+            store=AnalyticsStore(config), db=db,
+            season=args.season or config.season, gw=args.gw, team_id=config.team_id,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.as_json else 2, default=str))
+        return 0
+
+    if args.command == "market":
+        from mova_fpl.analytics.tool_runner import run_market_tool
+        from mova_fpl.ops.analytics_store import AnalyticsStore
+
+        config.validate_postgres()
+        payload = run_market_tool(
+            store=AnalyticsStore(config),
+            season=args.season or config.season, gw=args.gw,
+            min_books=args.min_books,
+            minutes_version=config.analytics_minutes_version,
+            points_version=config.analytics_points_version,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.as_json else 2, default=str))
+        return 0
+
+    if args.command == "scout":
+        from mova_fpl.analytics.tool_runner import run_scout_tool
+        from mova_fpl.ops.analytics_store import AnalyticsStore
+
+        config.validate_postgres()
+        payload = run_scout_tool(
+            store=AnalyticsStore(config),
+            season=args.season or config.season, gw=args.gw,
+            horizon=args.horizon,
+            minutes_version=config.analytics_minutes_version,
+            points_version=config.analytics_points_version,
+            position=args.pos, max_price=args.max_price,
+            replace=args.replace, private_state_path=args.private_state_path,
+            team_id=config.team_id, top_n=args.top,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.as_json else 2, default=str))
+        return 0
+
+    if args.command == "chips":
+        from mova_fpl.analytics.tool_runner import run_chips_tool
+        from mova_fpl.ops.analytics_store import AnalyticsStore
+
+        config.validate_postgres()
+        payload = run_chips_tool(
+            store=AnalyticsStore(config),
+            season=args.season or config.season, gw=args.gw,
+            team_id=config.team_id, lookahead=args.lookahead,
+            minutes_version=config.analytics_minutes_version,
+            points_version=config.analytics_points_version,
+            private_state_path=args.private_state_path,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=None if args.as_json else 2, default=str))
         return 0
 
     if args.command == "memory":

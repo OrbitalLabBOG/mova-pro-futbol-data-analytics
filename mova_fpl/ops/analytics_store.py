@@ -397,6 +397,171 @@ class AnalyticsStore:
             ).fetchall()
         return pd.DataFrame(rows), artifact["artifact_id"], bool(is_checked and len(rows) > 0)
 
+    def approved_batch_for_gw(self, season: str, gw: int, *, variant: str = "baseline") -> dict | None:
+        with connect(self.config, autocommit=True) as con:
+            row = con.execute(
+                """select * from analytics.model_projection_batches
+                where season=%s and target_gw=%s and variant=%s and status='approved'
+                order by generated_at desc limit 1""",
+                (season, int(gw), variant),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def market_intel_inputs(self, *, fpl_artifact_id: str, season: str, gw: int,
+                            as_of: datetime) -> dict:
+        """Devuelve fixtures oficiales + primera y ultima captura de cuotas <= as_of."""
+        with connect(self.config, autocommit=True) as con:
+            fixtures = con.execute(
+                """select f.fixture_id as fixture,f.kickoff_time,
+                  h.name as home_team,a.name as away_team
+                from analytics.fpl_fixture_observations f
+                join analytics.fpl_team_observations h
+                  on h.artifact_id=f.artifact_id and h.team_id=f.team_h
+                join analytics.fpl_team_observations a
+                  on a.artifact_id=f.artifact_id and a.team_id=f.team_a
+                where f.artifact_id=%s and f.event=%s order by f.fixture_id""",
+                (fpl_artifact_id, int(gw)),
+            ).fetchall()
+            latest_art = con.execute(
+                """select artifact_id, observed_at from raw.source_artifacts
+                where source_name='market_odds' and season=%s and observed_at<=%s
+                  and quality_status='valid'
+                order by observed_at desc limit 1""",
+                (season, as_of),
+            ).fetchone()
+            latest_rows = [] if not latest_art else con.execute(
+                """select provider_event_id,commence_time,home_team,away_team,
+                  bookmaker_key,market_key,outcome_name,price,point
+                from analytics.market_odds_observations where artifact_id=%s""",
+                (latest_art["artifact_id"],),
+            ).fetchall()
+            event_ids = sorted({str(r["provider_event_id"]) for r in latest_rows})
+            open_rows = []
+            if event_ids:
+                first_arts = con.execute(
+                    """select distinct on (o.provider_event_id)
+                      o.provider_event_id, o.artifact_id
+                    from analytics.market_odds_observations o
+                    join raw.source_artifacts a on a.artifact_id=o.artifact_id
+                    where o.provider_event_id = any(%s) and a.observed_at<=%s
+                      and a.quality_status='valid'
+                    order by o.provider_event_id, a.observed_at asc""",
+                    (event_ids, as_of),
+                ).fetchall()
+                pairs = [(r["provider_event_id"], r["artifact_id"]) for r in first_arts]
+                if pairs:
+                    art_ids = sorted({a for _, a in pairs})
+                    raw_open = con.execute(
+                        """select artifact_id,provider_event_id,commence_time,home_team,away_team,
+                          bookmaker_key,market_key,outcome_name,price,point
+                        from analytics.market_odds_observations
+                        where artifact_id = any(%s) and provider_event_id = any(%s)""",
+                        (art_ids, event_ids),
+                    ).fetchall()
+                    pair_set = set(pairs)
+                    open_rows = [
+                        r for r in raw_open
+                        if (str(r["provider_event_id"]), r["artifact_id"]) in pair_set
+                    ]
+        return {
+            "fixtures": [dict(r) for r in fixtures],
+            "latest_artifact_id": latest_art["artifact_id"] if latest_art else None,
+            "latest_observed_at": latest_art["observed_at"] if latest_art else None,
+            "latest_rows": [dict(r) for r in latest_rows],
+            "open_rows": [dict(r) for r in open_rows],
+        }
+
+    def scout_role_l5(self, season: str, before_gw: int, *, window: int = 5) -> dict[int, dict]:
+        """Agrega telemetria L5 (DefCon, xGI, BPS) desde fpl_event_live_observations."""
+        min_gw = max(1, int(before_gw) - int(window))
+        max_gw = int(before_gw) - 1
+        if max_gw < 1:
+            return {}
+        with connect(self.config, autocommit=True) as con:
+            rows = con.execute(
+                """with latest_per_gw as (
+                  select distinct on (l.event) l.event, l.artifact_id
+                  from analytics.fpl_event_live_observations l
+                  join raw.source_artifacts a on a.artifact_id=l.artifact_id
+                  where l.season=%s and l.event between %s and %s and a.quality_status='valid'
+                  order by l.event, l.observed_at desc
+                )
+                select l.element, l.minutes, l.stats
+                from analytics.fpl_event_live_observations l
+                join latest_per_gw g on g.event=l.event and g.artifact_id=l.artifact_id
+                where l.season=%s""",
+                (season, min_gw, max_gw, season),
+            ).fetchall()
+        acc: dict[int, dict] = {}
+        for r in rows:
+            el = int(r["element"])
+            mins = int(r.get("minutes") or 0)
+            st = r.get("stats") or {}
+            d = acc.setdefault(el, {"mins": 0, "apps": 0, "dc": 0, "dc_hits_10": 0, "dc_hits_12": 0,
+                                    "xgi": 0.0, "goals": 0, "xg": 0.0, "bps": 0})
+            if mins > 0:
+                d["apps"] += 1
+            d["mins"] += mins
+            dc = int(st.get("defensive_contribution") or 0)
+            d["dc"] += dc
+            if dc >= 10:
+                d["dc_hits_10"] += 1
+            if dc >= 12:
+                d["dc_hits_12"] += 1
+            d["xgi"] += float(st.get("expected_goal_involvements") or 0.0)
+            d["goals"] += int(st.get("goals_scored") or 0)
+            d["xg"] += float(st.get("expected_goals") or 0.0)
+            d["bps"] += int(st.get("bps") or 0)
+        out: dict[int, dict] = {}
+        for el, d in acc.items():
+            m90 = d["mins"] / 90.0 if d["mins"] > 0 else 0.0
+            apps = max(1, d["apps"])
+            out[el] = {
+                "l5_minutes": d["mins"],
+                "l5_apps": d["apps"],
+                "defcon90": round(d["dc"] / m90, 2) if m90 > 0 else 0.0,
+                "defcon_hit10_rate": round(d["dc_hits_10"] / apps, 2),
+                "defcon_hit12_rate": round(d["dc_hits_12"] / apps, 2),
+                "xgi90": round(d["xgi"] / m90, 3) if m90 > 0 else 0.0,
+                "g_minus_xg": round(d["goals"] - d["xg"], 2),
+                "bps90": round(d["bps"] / m90, 1) if m90 > 0 else 0.0,
+            }
+        return out
+
+    def scout_whoscored_l5(self, season: str) -> dict[str, dict]:
+        """Agrega telemetria Opta L5 (toques en area y balon parado) desde whoscored_events si existe."""
+        try:
+            with connect(self.config, autocommit=True) as con:
+                rows = con.execute(
+                    """with recent_matches as (
+                      select distinct match_id from analytics.whoscored_events
+                      where season=%s order by match_id desc limit 50
+                    )
+                    select lower(player_name) as pname,
+                      count(*) filter (where is_touch is true and x >= 83.0 and y between 21.1 and 78.9) as box_touches,
+                      count(*) filter (where qualifiers::text ilike '%%CornerTaken%%') as corners,
+                      count(*) filter (where qualifiers::text ilike '%%DirectFreekick%%') as fk_shots,
+                      count(*) filter (where qualifiers::text ilike '%%Penalty%%' and event_type in ('Goal','SavedShot','MissedShots','ShotOnPost')) as pens,
+                      count(distinct match_id) as matches
+                    from analytics.whoscored_events
+                    where season=%s and match_id in (select match_id from recent_matches)
+                      and player_name is not null
+                    group by 1""",
+                    (season, season),
+                ).fetchall()
+            return {
+                str(r["pname"]): {
+                    "ws_matches": int(r["matches"] or 0),
+                    "box_touches_per_match": round(int(r["box_touches"] or 0) / max(1, int(r["matches"] or 1)), 2),
+                    "corners_taken": int(r["corners"] or 0),
+                    "fk_shots": int(r["fk_shots"] or 0),
+                    "pens_taken": int(r["pens"] or 0),
+                }
+                for r in rows
+            }
+        except Exception:
+            return {}
+
     def reference_metrics(self, batch: dict, *, limit: int) -> list[dict]:
         with connect(self.config, autocommit=True) as con:
             rows = con.execute(

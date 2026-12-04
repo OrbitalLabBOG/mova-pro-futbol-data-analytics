@@ -542,8 +542,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--delivery-scope", choices=("lineup-v1",))
     ap.add_argument("--chips", action="store_true",
                     help="deja que el planificador proponga chips (exige --team-id)")
-    ap.add_argument("--chip-planner", choices=("auto", "bellman", "heuristic"), default="auto",
-                    help="motor de timing de chips: auto usa Bellman si existe artefacto season-value")
+    ap.add_argument("--chip-planner", choices=("auto", "window", "bellman", "heuristic"), default="auto",
+                    help="motor de timing de chips: auto usa WindowAssignmentPlanner determinista v2.2")
     ap.add_argument("--season-value-artifact",
                     help="ruta opcional al JSON mova-season-value-shadow-v1 para Bellman")
     ap.add_argument("--lookahead", type=int, default=6,
@@ -722,17 +722,31 @@ def main() -> None:
     if args.chips:
         solo = _planner_chips(estado, research)
         ocfg_chip = optimizer_config(cfg, len(matriz))
-        sv_model, planner_provenance = _load_season_value_with_provenance(
-            args.season,
-            planner_mode=getattr(args, "chip_planner", "auto"),
-            explicit_path=getattr(args, "season_value_artifact", None),
-        )
-        if sv_model is not None:
-            from mova_fpl.engine.season_value import plan_season_value
-            veredicto = plan_season_value(estado, matriz, ocfg_chip, sv_model, solo=solo)
+        planner_mode = getattr(args, "chip_planner", "auto")
+        if planner_mode in {"auto", "window"} and horizon_projection_mode == "fixture_by_fixture":
+            from mova_fpl.engine.chip_matrix import plan_window_assignment
+            veredicto = plan_window_assignment(estado, matriz, solo=solo)
+            planner_provenance = {
+                "requested_mode": planner_mode,
+                "planner_effective": "window_assignment",
+                "artifact_path": None,
+                "artifact_sha256": None,
+                "selected_for_execution": True,
+                "artifact_models": {"minutes": args.minutes_version, "points": args.version},
+                "fallback_reason": None,
+            }
         else:
-            pcfg = PlannerConfig(enabled=True, structure_lookahead=args.lookahead, solo=solo)
-            veredicto = plan(estado, matriz, ocfg_chip, pcfg)
+            sv_model, planner_provenance = _load_season_value_with_provenance(
+                args.season,
+                planner_mode=planner_mode,
+                explicit_path=getattr(args, "season_value_artifact", None),
+            )
+            if sv_model is not None:
+                from mova_fpl.engine.season_value import plan_season_value
+                veredicto = plan_season_value(estado, matriz, ocfg_chip, sv_model, solo=solo)
+            else:
+                pcfg = PlannerConfig(enabled=True, structure_lookahead=args.lookahead, solo=solo)
+                veredicto = plan(estado, matriz, ocfg_chip, pcfg)
         print(f"      {veredicto.as_note()}")
         if "bench_boost" in estado.chips_available(args.gw):
             from mova_fpl.engine.chip_compare import compare_bench_boost
