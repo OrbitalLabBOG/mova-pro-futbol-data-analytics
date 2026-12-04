@@ -225,7 +225,7 @@ def acta_argv(config: RuntimeConfig, *, gw: int, horizon: int, chips: bool,
     argv = [
         sys.executable, "-m", "mova_fpl.cli.live", "--season", config.season,
         "--gw", str(int(gw)), "--policy", "milp", "--horizon", str(int(horizon)),
-        "--top-k", "0", "--version", versions["points"],
+        "--top-k", "30", "--version", versions["points"],
         "--minutes-version", versions["minutes"], "--team-id", str(config.team_id),
         "--dry-run", "--out", str(out_dir / "acta.md"),
         "--json-out", str(out_dir / "candidates.json"),
