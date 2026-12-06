@@ -182,3 +182,41 @@ def test_window_assignment_planner_assigns_non_colliding_optimal_gws():
     verdict = plan_window_assignment(st, hxp)
     assert verdict.chip == "bench_boost"
     assert verdict.evidence["window_plan"]["assignments"]["triple_captain"]["recommended_gw"] == 16
+
+
+def test_build_chips_matrix_applies_bb_decay_only_and_keeps_tc_undiscounted():
+    from types import SimpleNamespace
+    from mova_fpl.rules.base import Position
+
+    players = [
+        SimpleNamespace(element=1, position=Position.GKP, team="A", price=5.0),
+        SimpleNamespace(element=2, position=Position.GKP, team="B", price=4.5),
+    ] + [
+        SimpleNamespace(element=i, position=Position.DEF, team=f"T{i%5}", price=5.0) for i in range(3, 8)
+    ] + [
+        SimpleNamespace(element=i, position=Position.MID, team=f"T{i%5}", price=6.0) for i in range(8, 13)
+    ] + [
+        SimpleNamespace(element=i, position=Position.FWD, team=f"T{i%5}", price=7.0) for i in range(13, 16)
+    ]
+    cands = tuple(
+        SimpleNamespace(element=p.element, name=f"P{p.element}", position=p.position, team=p.team, price=p.price, xp=4.0)
+        for p in players
+    )
+    rules = SimpleNamespace(window_for=lambda g: SimpleNamespace(name="H1", last_gw=19))
+    state = SimpleNamespace(
+        season="2026-27", gw=15, is_cold_start=False,
+        squad=SimpleNamespace(players=tuple(players)),
+        candidates=cands, bank=0.0, chips=rules, chips_used=(),
+        chips_available=lambda g: ("bench_boost", "triple_captain"),
+    )
+    # Identical raw xP in GW15 and GW16: TC must stay identical (decay=1.0), BB gets 0.98 in GW16
+    xp_same = {p.element: (7.0 if p.element == 13 else (3.0 if p.element in (2, 7, 12, 15) else 5.0)) for p in players}
+    mat = build_chips_matrix(state, {15: xp_same, 16: xp_same}, lookahead=2)
+    tc15 = mat["opportunity_matrix"]["triple_captain"]["15"]["expected_gain"]
+    tc16 = mat["opportunity_matrix"]["triple_captain"]["16"]["expected_gain"]
+    bb15 = mat["opportunity_matrix"]["bench_boost"]["15"]["expected_gain"]
+    bb16 = mat["opportunity_matrix"]["bench_boost"]["16"]["expected_gain"]
+    assert tc15 == tc16 == 7.0
+    assert bb15 == 12.0
+    assert bb16 == round(12.0 * 0.98, 2)
+    assert mat["opportunity_matrix"]["bench_boost"]["16"]["bb_decay"] == 0.98
