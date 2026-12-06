@@ -182,6 +182,7 @@ def fixture_horizon_projection(*, history: pd.DataFrame, roster: pd.DataFrame,
         expected: defaultdict[int, float] = defaultdict(float)
         variance: defaultdict[int, float] = defaultdict(float)
         games: defaultdict[int, int] = defaultdict(int)
+        comp_sums: dict[str, defaultdict[int, float]] = {}
         gw_schedule = visible[visible["gw"].astype(int) == target_gw]
         rows: list[pd.DataFrame] = []
 
@@ -207,17 +208,22 @@ def fixture_horizon_projection(*, history: pd.DataFrame, roster: pd.DataFrame,
             minute_proba = np.vstack([
                 by_probability[int(element)] for element in fixture_roster["element"]
             ])
-            detail = modelos["points"].project(
+            detail_fx = modelos["points"].project(
                 history, fixture_roster, minute_proba, scoring,
                 scoring.defcon_thresholds,
                 equipos=_opponent_names(gw_schedule), prepared=prepared,
             )
-            for element, mu, sd in zip(
-                    fixture_roster["element"], detail["xp"], detail["xp_sd"]):
+            pts_cols = [c for c in detail_fx.columns if c.startswith("pts_")]
+            for c in pts_cols:
+                comp_sums.setdefault(c, defaultdict(float))
+            for idx_r, (element, mu, sd) in enumerate(zip(
+                    fixture_roster["element"], detail_fx["xp"], detail_fx["xp_sd"])):
                 key = int(element)
                 expected[key] += float(mu)
                 variance[key] += float(sd) ** 2
                 games[key] += 1
+                for c in pts_cols:
+                    comp_sums[c][key] += float(detail_fx[c].iloc[idx_r])
 
         discount = float(decay) ** (target_gw - int(gw))
         horizon_xp[target_gw] = {element: expected[element] * discount for element in ids}
@@ -233,6 +239,16 @@ def fixture_horizon_projection(*, history: pd.DataFrame, roster: pd.DataFrame,
                 lambda element: float(np.sqrt(variance[int(element)]))
             ).fillna(0.0)
         detail["n_fixtures"] = detail["element"].map(games).fillna(0).astype(int)
+        detail["p_juega"] = detail["element"].map(
+            lambda el: float(by_probability[int(el)][1] + by_probability[int(el)][2])
+            if int(el) in by_probability else 0.0
+        )
+        detail["p_60"] = detail["element"].map(
+            lambda el: float(by_probability[int(el)][2])
+            if int(el) in by_probability else 0.0
+        )
+        for c, cmap in comp_sums.items():
+            detail[c] = detail["element"].map(cmap).fillna(0.0)
         horizon_detail[target_gw] = detail
         if target_gw == int(gw):
             current_detail = detail

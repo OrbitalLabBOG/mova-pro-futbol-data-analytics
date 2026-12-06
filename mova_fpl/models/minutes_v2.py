@@ -110,15 +110,61 @@ def build_v2_features(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
+def _conserve_pool(
+    p_play: np.ndarray,
+    p_60_given: np.ndarray,
+    pos: np.ndarray,
+    *,
+    target_play: float,
+    target_60: float,
+    eta: float,
+    min_free: int = 1,
+    free_lo: float = 1e-4,
+) -> tuple[np.ndarray, np.ndarray]:
+    pp = p_play[pos].copy()
+    free = (pp > free_lo) & (pp < 0.995)
+    if free.sum() >= min_free:
+        logits_f = logit(pp[free])
+        fixed_sum = float(pp[~free].sum())
+        rem_target = float(np.clip(target_play - fixed_sum, 0.05, float(free.sum()) - 0.01))
+        try:
+            delta = brentq(lambda d: float(expit(logits_f + d).sum()) - rem_target, -10.0, 10.0)
+        except ValueError:
+            delta = 0.0
+        pp[free] = expit(logits_f + eta * delta)
+
+    p60 = np.clip(pp * p_60_given[pos], 1e-5, 1.0 - 1e-5)
+    free60 = (p60 > free_lo) & (p60 < 0.995)
+    if free60.sum() >= min_free:
+        l60 = logit(p60[free60])
+        rem60 = float(np.clip(target_60 - float(p60[~free60].sum()), 0.05, float(free60.sum()) - 0.01))
+        try:
+            d60 = brentq(lambda d: float(expit(l60 + d).sum()) - rem60, -10.0, 10.0)
+        except ValueError:
+            d60 = 0.0
+        p60_new = p60.copy()
+        p60_new[free60] = np.minimum(pp[free60], expit(l60 + eta * d60))
+    else:
+        p60_new = p60
+    return pp, p60_new
+
+
 def apply_squad_conservation(
     df: pd.DataFrame,
     proba: np.ndarray,
     *,
     target_play: float = 15.2,
     target_60: float = 10.2,
-    eta: float = 0.90,
+    eta: float = 1.0,
+    target_play_gk: float = 1.01,
+    target_60_gk: float = 0.99,
 ) -> np.ndarray:
-    """Shift non-pinned player logits per team-fixture so expected squad totals stay coherent."""
+    """Shift non-pinned player logits per team-fixture so expected squad totals stay coherent.
+
+    When `position` is present, conserves GKs (1.01 / 0.99) and Outfielders
+    (target_play - 1.01 / target_60 - 0.99) independently so injured/flagged GKs
+    reallocate probability mass to backup GKs instead of leaking saves/appearances.
+    """
     out = np.asarray(proba, dtype=float).copy()
     if len(out) == 0 or eta <= 0.0:
         return out
@@ -132,38 +178,45 @@ def apply_squad_conservation(
         return out
 
     work = df.reset_index(drop=True)
+    has_pos = "position" in work.columns
+    pos_norm = (
+        work["position"].astype(str).str.upper().replace({"GK": "GKP"}).to_numpy()
+        if has_pos else None
+    )
     for _, idx in work.groupby(group_cols, sort=False).groups.items():
         pos = np.asarray(idx, dtype=int)
         if len(pos) < 11:
             continue
-        pp = p_play[pos]
-        free = (pp > 0.01) & (pp < 0.99)
-        if free.sum() < 5:
-            continue
-        logits_f = logit(pp[free])
-        fixed_sum = float(pp[~free].sum())
-        rem_target = float(np.clip(target_play - fixed_sum, 0.5, float(free.sum()) - 0.1))
-        try:
-            delta = brentq(lambda d: float(expit(logits_f + d).sum()) - rem_target, -6.0, 6.0)
-        except ValueError:
-            delta = 0.0
-        pp_new = pp.copy()
-        pp_new[free] = expit(logits_f + eta * delta)
+        if has_pos and pos_norm is not None:
+            gk_mask = pos_norm[pos] == "GKP"
+            gk_pos = pos[gk_mask]
+            out_pos = pos[~gk_mask]
+            if len(gk_pos) >= 1 and len(out_pos) >= 10:
+                pp_gk, p60_gk = _conserve_pool(
+                    p_play, p_60_given, gk_pos,
+                    target_play=target_play_gk, target_60=target_60_gk,
+                    eta=eta, min_free=1, free_lo=1e-4,
+                )
+                out[gk_pos, 2] = p60_gk
+                out[gk_pos, 1] = np.clip(pp_gk - p60_gk, 0.0, 1.0)
+                out[gk_pos, 0] = np.clip(1.0 - pp_gk, 0.0, 1.0)
 
-        p60 = np.clip(pp_new * p_60_given[pos], 1e-5, 1.0 - 1e-5)
-        free60 = (p60 > 0.01) & (p60 < 0.99)
-        if free60.sum() >= 5:
-            l60 = logit(p60[free60])
-            rem60 = float(np.clip(target_60 - float(p60[~free60].sum()), 0.5, float(free60.sum()) - 0.1))
-            try:
-                d60 = brentq(lambda d: float(expit(l60 + d).sum()) - rem60, -6.0, 6.0)
-            except ValueError:
-                d60 = 0.0
-            p60_new = p60.copy()
-            p60_new[free60] = np.minimum(pp_new[free60], expit(l60 + eta * d60))
-        else:
-            p60_new = p60
+                pp_out, p60_out = _conserve_pool(
+                    p_play, p_60_given, out_pos,
+                    target_play=max(10.0, target_play - target_play_gk),
+                    target_60=max(7.0, target_60 - target_60_gk),
+                    eta=eta, min_free=5, free_lo=0.01,
+                )
+                out[out_pos, 2] = p60_out
+                out[out_pos, 1] = np.clip(pp_out - p60_out, 0.0, 1.0)
+                out[out_pos, 0] = np.clip(1.0 - pp_out, 0.0, 1.0)
+                continue
 
+        pp_new, p60_new = _conserve_pool(
+            p_play, p_60_given, pos,
+            target_play=target_play, target_60=target_60,
+            eta=eta, min_free=5, free_lo=0.01,
+        )
         out[pos, 2] = p60_new
         out[pos, 1] = np.clip(pp_new - p60_new, 0.0, 1.0)
         out[pos, 0] = np.clip(1.0 - pp_new, 0.0, 1.0)
@@ -366,5 +419,5 @@ class MinutesModelV2(MinutesModel):
             roster, proba,
             target_play=self.target_play,
             target_60=self.target_60,
-            eta=self.conservation_eta,
+            eta=1.0,
         )

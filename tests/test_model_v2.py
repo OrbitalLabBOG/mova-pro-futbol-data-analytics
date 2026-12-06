@@ -209,9 +209,42 @@ def test_fit_candidate_v2_and_projection_end_to_end(tmp_path: Path):
     )
     assert set(horizon.horizon_xp.keys()) == {6, 7}
     assert len(horizon.horizon_xp[6]) == len(roster)
+    assert "p_juega" in horizon.current_detail.columns
+    assert "p_60" in horizon.current_detail.columns
+    assert "pts_goles" in horizon.current_detail.columns
 
-    # Signature check: 2.0.0 uses two-sided Dixon-Coles, 1.1.0 stays unchanged
+    # Signature check: 2.0.0 uses two-sided Dixon-Coles (M1e: 0.25 / 0.50), 1.1.0 stays unchanged
     sig_v2 = projection_signature("2.0.0", "2.0.0", market=True)
     sig_v1 = projection_signature("1.1.0", "1.1.0", market=True)
     assert sig_v2["versions"]["market_model"] == "dixon_coles_two_sided"
+    assert sig_v2["versions"]["market_weight_att"] == pytest.approx(0.25)
+    assert sig_v2["versions"]["market_weight_def"] == pytest.approx(0.50)
     assert sig_v1["versions"]["market_weight"] == 0.95
+
+
+def test_squad_conservation_splits_gk_and_outfield_pools():
+    # 2 GKs (starter at 75% yellow flag -> p60=0.72, backup at p60=0.01) + 14 outfielders
+    positions = ["GKP", "GKP"] + ["DEF"] * 5 + ["MID"] * 6 + ["FWD"] * 3
+    df = pd.DataFrame({
+        "season": ["2026-27"] * len(positions),
+        "gw": [14] * len(positions),
+        "team": ["Arsenal"] * len(positions),
+        "fixture": [140] * len(positions),
+        "position": positions,
+    })
+    proba = np.zeros((len(positions), 3), dtype=float)
+    proba[0] = [0.25, 0.03, 0.72]   # flagged starter GK
+    proba[1] = [0.985, 0.005, 0.01] # backup GK
+    proba[2] = [1.0, 0.0, 0.0]      # injured defender (0%)
+    proba[3:12] = [0.10, 0.12, 0.78]
+    proba[12:] = [0.45, 0.35, 0.20]
+
+    reconciled = apply_squad_conservation(df, proba, target_play=15.06, target_60=10.30, eta=1.0)
+    assert np.allclose(reconciled.sum(axis=1), 1.0)
+    assert np.allclose(reconciled[2, 1:], 0.0)
+    # GK pool conserves ~1.01 play / ~0.99 p60 (backup GK absorbs mass from flagged #1)
+    assert reconciled[:2, 2].sum() == pytest.approx(0.99, abs=0.03)
+    assert (reconciled[:2, 1] + reconciled[:2, 2]).sum() == pytest.approx(1.01, abs=0.03)
+    assert reconciled[1, 2] > proba[1, 2] * 3.0
+    # Outfield pool conserves independently (~9.31 p60)
+    assert reconciled[2:, 2].sum() == pytest.approx(10.30 - 0.99, abs=0.10)

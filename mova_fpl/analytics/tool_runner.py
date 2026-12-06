@@ -84,19 +84,32 @@ def run_market_tool(
         pts_model = load_model("points", points_version)
         roster = live.roster(boot, fixtures, season, int(gw))
         equipos = live.teams(boot)
-        if hasattr(pts_model, "prepare_history"):
-            prepared = pts_model.prepare_history(hist)
-            fuerza = prepared["fuerza"]
-            lam_team, lam_opp, p_cs = pts_model._contexto_partido(roster, fuerza, equipos=equipos)
+        if hasattr(pts_model, "_team_strength_causal"):
+            fuerza = pts_model._team_strength_causal(hist, season)
+            cs_alpha = float(getattr(pts_model, "cs_alpha", 8.0))
+            prom_att = float(getattr(pts_model, "promoted_att", 0.80))
+            prom_def = float(getattr(pts_model, "promoted_def", 1.22))
             for idx, r in roster.reset_index(drop=True).iterrows():
                 if int(r.get("was_home", 0)) == 1 and pd.notna(r.get("fixture")):
                     fid = int(r["fixture"])
                     if fid not in model_lambdas:
+                        t_h = str(r.get("team", ""))
+                        opp_raw = r.get("opponent_team")
+                        try:
+                            t_a = equipos.get(int(opp_raw), str(opp_raw))
+                        except (TypeError, ValueError):
+                            t_a = str(opp_raw)
+                        at_h = fuerza["att"].get(t_h, prom_att if t_h not in fuerza["prev_teams"] else 1.0)
+                        df_h = fuerza["def"].get(t_h, prom_def if t_h not in fuerza["prev_teams"] else 1.0)
+                        at_a = fuerza["att"].get(t_a, prom_att if t_a not in fuerza["prev_teams"] else 1.0)
+                        df_a = fuerza["def"].get(t_a, prom_def if t_a not in fuerza["prev_teams"] else 1.0)
+                        lh = max(0.15, fuerza["mean_g"] * at_h * df_a * fuerza["home_f"])
+                        la = max(0.15, fuerza["mean_g"] * at_a * df_h * fuerza["away_f"])
                         model_lambdas[fid] = {
-                            "lam_h_v2": float(lam_team[idx]),
-                            "lam_a_v2": float(lam_opp[idx]),
-                            "p_cs_h_v2": float(p_cs[idx]),
-                            "p_cs_a_v2": float((1.0 + float(lam_team[idx]) / getattr(pts_model, "cs_alpha", 4.5)) ** (-getattr(pts_model, "cs_alpha", 4.5))),
+                            "lam_h_v2": float(lh),
+                            "lam_a_v2": float(la),
+                            "p_cs_h_v2": float((1.0 + la / cs_alpha) ** (-cs_alpha)),
+                            "p_cs_a_v2": float((1.0 + lh / cs_alpha) ** (-cs_alpha)),
                         }
     except Exception:
         model_lambdas = {}
@@ -107,7 +120,7 @@ def run_market_tool(
         open_odds_rows=inputs["open_rows"],
         model_lambdas=model_lambdas,
         min_books_h2h=int(min_books),
-        min_books_totals=max(3, min(int(min_books), 3)),
+        min_books_totals=max(2, min(int(min_books), 2)),
         gw=int(gw),
         season=season,
     )
@@ -144,7 +157,7 @@ def run_eval_gw_tool(
     decision_note = None
     if db is not None:
         try:
-            notes = db.list_strategy_notes(season=season, gw=int(gw), kinds=("decision",), limit=5)
+            notes = db.strategy_notes(season=season, gw=int(gw), kinds=("decision",), limit=5)
             decision_note = notes[0] if notes else None
         except Exception:
             pass
