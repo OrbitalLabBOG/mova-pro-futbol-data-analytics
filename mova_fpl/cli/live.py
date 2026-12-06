@@ -725,7 +725,18 @@ def main() -> None:
         planner_mode = getattr(args, "chip_planner", "auto")
         if planner_mode in {"auto", "window"} and horizon_projection_mode == "fixture_by_fixture":
             from mova_fpl.engine.chip_matrix import plan_window_assignment
-            veredicto = plan_window_assignment(estado, matriz, solo=solo)
+            # Los chips de un solo uso (TC/FH/BB) se comparan sobre xP sin descuento
+            # de horizonte de transferencias (cfg.decay=0.84); BB aplica su propia
+            # friccion leve (0.98/GW) dentro de build_chips_matrix.
+            decay_val = float(cfg.decay) if 0.0 < float(cfg.decay) <= 1.0 else 1.0
+            matriz_chips = {
+                int(g): {
+                    el: float(val) / (decay_val ** max(0, int(g) - int(args.gw)))
+                    for el, val in xpm.items()
+                }
+                for g, xpm in matriz.items()
+            }
+            veredicto = plan_window_assignment(estado, matriz_chips, solo=solo)
             planner_provenance = {
                 "requested_mode": planner_mode,
                 "planner_effective": "window_assignment",

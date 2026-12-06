@@ -224,12 +224,14 @@ def build_chips_matrix(
             }
 
         if "bench_boost" in chips_avail:
-            bb_gain = round(sum(float(xpm.get(p["element"], 0.0)) for p in bench), 2)
+            bb_discount = 0.98 ** max(0, int(g) - gw)
+            bb_gain = round(sum(float(xpm.get(p["element"], 0.0)) for p in bench) * bb_discount, 2)
             bench_clubs = Counter(p["team"] for p in bench)
             bench_p60s = [float(p60[p["element"]]) for p in bench if p["element"] in p60]
             opp_numeric["bench_boost"][g] = bb_gain
             opp_detail["bench_boost"][str(g)] = {
                 "expected_gain": bb_gain,
+                "bb_decay": round(bb_discount, 4),
                 "bench_players": [
                     {"element": p["element"], "name": p["name"], "team": p["team"],
                      "xp": round(float(xpm.get(p["element"], 0.0)), 2)}
