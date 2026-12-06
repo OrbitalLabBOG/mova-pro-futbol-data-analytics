@@ -15,8 +15,8 @@ from mova_fpl.models.points import PointsModel
 from mova_fpl.models.points_v2 import PointsModelV2
 
 MARKET_WEIGHT = 0.95  # seleccionado antes de holdout en el experimento versionado
-MARKET_WEIGHT_DEF_V2 = 0.75
-MARKET_WEIGHT_ATT_V2 = 0.65
+MARKET_WEIGHT_DEF_V2 = 0.50
+MARKET_WEIGHT_ATT_V2 = 0.25
 DIXON_COLES_RHO_V2 = -0.10
 
 _ALIASES = {
@@ -280,7 +280,7 @@ def build_market_intel(
     open_odds_rows: list[dict] | None = None,
     model_lambdas: dict[int, dict] | None = None,
     min_books_h2h: int = 5,
-    min_books_totals: int = 3,
+    min_books_totals: int = 2,
     max_fit_rmse: float = 0.025,
     gw: int | None = None,
     season: str = "2026-27",
@@ -469,11 +469,11 @@ class MarketDixonColesPointsModel(PointsModelV2):
             h_mask = (in_fix & homes).to_numpy()
             a_mask = (in_fix & ~homes).to_numpy()
             if h_mask.any():
-                lt[h_mask] = np.exp(w_a * np.log(max(lh, 0.1)) + (1.0 - w_a) * np.log(np.maximum(lt[h_mask], 0.1)))
+                lt[h_mask] = w_a * max(lh, 0.1) + (1.0 - w_a) * np.maximum(lt[h_mask], 0.1)
                 lo[h_mask] = np.exp(w_d * np.log(max(la, 0.1)) + (1.0 - w_d) * np.log(np.maximum(lo[h_mask], 0.1)))
                 cs[h_mask] = np.clip(w_d * cs_h + (1.0 - w_d) * cs[h_mask], 0.01, 0.85)
             if a_mask.any():
-                lt[a_mask] = np.exp(w_a * np.log(max(la, 0.1)) + (1.0 - w_a) * np.log(np.maximum(lt[a_mask], 0.1)))
+                lt[a_mask] = w_a * max(la, 0.1) + (1.0 - w_a) * np.maximum(lt[a_mask], 0.1)
                 lo[a_mask] = np.exp(w_d * np.log(max(lh, 0.1)) + (1.0 - w_d) * np.log(np.maximum(lo[a_mask], 0.1)))
                 cs[a_mask] = np.clip(w_d * cs_a + (1.0 - w_d) * cs[a_mask], 0.01, 0.85)
         return np.clip(lt, 0.1, 5.5), np.clip(lo, 0.05, 5.5), cs

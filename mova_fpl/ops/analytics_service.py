@@ -447,30 +447,34 @@ class AnalyticsService:
             )
             return persist(projection, variant, status, identity_)
 
-        baseline_signature = projection_signature(
-            active_minutes, active_points,
-            market=False,
-        )
-        batches = [cached_or_project("baseline", "approved", baseline_signature)]
         market = self.store.market_context(
             fpl_artifact_id=artifact["artifact_id"], season=self.config.season,
             gw=gw, as_of=min(now, deadline),
         )
         quality = market["quality"]
-        if (market["artifact_id"] and quality["coverage_ratio"] == 1.0
-                and quality["minimum_bookmakers"] >= 5):
-            shadow_signature = projection_signature(
+        market_eligible = bool(
+            market["artifact_id"]
+            and quality["coverage_ratio"] == 1.0
+            and quality["minimum_bookmakers"] >= 5
+        )
+        if market_eligible:
+            baseline_signature = projection_signature(
                 active_minutes, active_points,
                 market=True,
             )
-            batches.append(cached_or_project(
-                "odds_cs_shadow", "shadow", shadow_signature,
+            batches = [cached_or_project(
+                "baseline", "approved", baseline_signature,
                 {"market_artifact_id": market["artifact_id"],
-                 "market_weight": 0.95, "market_quality": quality},
+                 "market_quality": quality},
                 market_context=market["context"],
-            ))
-            odds_status = "projected_shadow"
+            )]
+            odds_status = "promoted_baseline"
         else:
+            baseline_signature = projection_signature(
+                active_minutes, active_points,
+                market=False,
+            )
+            batches = [cached_or_project("baseline", "approved", baseline_signature)]
             odds_status = "unavailable_or_incomplete"
         release_shadow = self.db.shadow_model_bundle_release()
         model_release_status = "inactive"
