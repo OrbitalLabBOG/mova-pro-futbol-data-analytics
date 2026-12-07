@@ -454,7 +454,7 @@ class AnalyticsService:
         quality = market["quality"]
         market_eligible = bool(
             market["artifact_id"]
-            and quality["coverage_ratio"] == 1.0
+            and quality["coverage_ratio"] >= 0.7
             and quality["minimum_bookmakers"] >= 5
         )
         if market_eligible:

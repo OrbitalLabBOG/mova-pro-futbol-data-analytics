@@ -76,7 +76,8 @@ def build_context(fixtures: list[dict], odds_rows: list[dict]) -> tuple[list[dic
         books: dict[str, list[dict]] = {}
         for row in event_rows:
             books.setdefault(str(row["bookmaker_key"]), []).append(row)
-        one_x_two, totals = [], []
+        one_x_two = []
+        totals_by_line: dict[float, list[float]] = {}
         for rows in books.values():
             h2h = {canonical_team(item["outcome_name"]): float(item["price"])
                    for item in rows if item["market_key"] == "h2h"}
@@ -85,15 +86,25 @@ def build_context(fixtures: list[dict], odds_rows: list[dict]) -> tuple[list[dic
             draw = h2h.get("draw")
             if home in h2h and away in h2h and draw:
                 one_x_two.append(_devig([h2h[home], draw, h2h[away]]))
-            line = {str(item["outcome_name"]).lower(): float(item["price"])
-                    for item in rows if item["market_key"] == "totals"
-                    and item.get("point") is not None and abs(float(item["point"]) - 2.5) < .01}
-            if "over" in line and "under" in line:
-                totals.append(_devig([line["over"], line["under"]])[0])
-        if not one_x_two or not totals:
+            by_pt: dict[float, dict[str, float]] = {}
+            for item in rows:
+                if item["market_key"] == "totals" and item.get("point") is not None:
+                    pt = round(float(item["point"]), 2)
+                    by_pt.setdefault(pt, {})[str(item["outcome_name"]).lower()] = float(item["price"])
+            for pt, pair in by_pt.items():
+                if "over" in pair and "under" in pair:
+                    totals_by_line.setdefault(pt, []).append(_devig([pair["over"], pair["under"]])[0])
+        if not one_x_two or not totals_by_line:
             continue
         p = np.mean(one_x_two, axis=0)
-        lam_h, lam_a, fit = infer_lambdas(p, float(np.mean(totals)))
+        if 2.5 in totals_by_line:
+            chosen_line = 2.5
+            lam_h, lam_a, fit = infer_lambdas(p, float(np.mean(totals_by_line[2.5])))
+        else:
+            chosen_line = max(totals_by_line, key=lambda pt: (len(totals_by_line[pt]), -abs(pt - 2.5)))
+            lam_h, lam_a, fit = infer_dc_lambdas_for_line(
+                p, float(np.mean(totals_by_line[chosen_line])), line=chosen_line,
+            )
         kickoff = pd.Timestamp(sample["commence_time"])
         candidates = [fixture for fixture in fixtures
                       if abs((pd.Timestamp(fixture["kickoff_time"]) - kickoff).total_seconds()) <= 300
