@@ -248,3 +248,36 @@ def test_squad_conservation_splits_gk_and_outfield_pools():
     assert reconciled[1, 2] > proba[1, 2] * 3.0
     # Outfield pool conserves independently (~9.31 p60)
     assert reconciled[2:, 2].sum() == pytest.approx(10.30 - 0.99, abs=0.10)
+
+
+def test_build_context_supports_alt_totals_line_3_5():
+    from mova_fpl.analytics.market import build_context
+
+    fixtures = [{
+        "fixture": 149,
+        "home_team": "Man City",
+        "away_team": "Chelsea",
+        "kickoff_time": "2026-12-12T17:30:00Z",
+    }]
+    odds_rows = [
+        {"provider_event_id": "ev1", "commence_time": "2026-12-12T17:30:00Z",
+         "home_team": "Manchester City", "away_team": "Chelsea",
+         "bookmaker_key": "pinnacle", "market_key": "h2h", "outcome_name": "Manchester City", "price": 1.65, "point": None},
+        {"provider_event_id": "ev1", "commence_time": "2026-12-12T17:30:00Z",
+         "home_team": "Manchester City", "away_team": "Chelsea",
+         "bookmaker_key": "pinnacle", "market_key": "h2h", "outcome_name": "Draw", "price": 4.20, "point": None},
+        {"provider_event_id": "ev1", "commence_time": "2026-12-12T17:30:00Z",
+         "home_team": "Manchester City", "away_team": "Chelsea",
+         "bookmaker_key": "pinnacle", "market_key": "h2h", "outcome_name": "Chelsea", "price": 5.00, "point": None},
+        {"provider_event_id": "ev1", "commence_time": "2026-12-12T17:30:00Z",
+         "home_team": "Manchester City", "away_team": "Chelsea",
+         "bookmaker_key": "pinnacle", "market_key": "totals", "outcome_name": "Over", "price": 2.05, "point": 3.5},
+        {"provider_event_id": "ev1", "commence_time": "2026-12-12T17:30:00Z",
+         "home_team": "Manchester City", "away_team": "Chelsea",
+         "bookmaker_key": "pinnacle", "market_key": "totals", "outcome_name": "Under", "price": 1.85, "point": 3.5},
+    ]
+    ctx, qual = build_context(fixtures, odds_rows)
+    assert len(ctx) == 1
+    assert qual["coverage_ratio"] == 1.0
+    assert ctx[0]["lambda_home"] > ctx[0]["lambda_away"]
+    assert ctx[0]["lambda_home"] + ctx[0]["lambda_away"] > 3.0
