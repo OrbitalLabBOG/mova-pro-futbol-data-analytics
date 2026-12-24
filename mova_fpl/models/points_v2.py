@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+from scipy.stats import nbinom
 
 from mova_fpl.models.cleansheet import CleanSheetModel, esperanza_division
 from mova_fpl.models.defcon import DefConModel
@@ -19,6 +20,20 @@ from mova_fpl.rules.base import Position
 
 NOMBRE = "points"
 VERSION_V2 = "2.0.0"
+
+
+def esperanza_division_nb(lam: np.ndarray, divisor: int, alpha: float) -> np.ndarray:
+    """Exact E[floor(X / divisor)] under Negative Binomial(mean=lam, disp=alpha).
+
+    Consistent with Gamma-Poisson clean-sheet probability (1 + lam/alpha)^(-alpha).
+    """
+    arr = np.maximum(np.asarray(lam, dtype=float), 0.0)
+    if alpha <= 0.0 or not np.isfinite(alpha):
+        return esperanza_division(arr, divisor)
+    p = alpha / (alpha + np.maximum(arr, 1e-9))
+    k = np.arange(0, 16, dtype=float)[:, None]
+    pmf = nbinom.pmf(k, alpha, p[None, :])
+    return np.where(arr <= 1e-9, 0.0, np.sum((k // int(divisor)) * pmf, axis=0))
 
 _RATE_SPECS = (
     ("goals_scored", "g90"),
@@ -59,6 +74,7 @@ class PointsModelV2(PointsModel):
     bonus_target_per_match: float = 6.20
     cs_alpha: float = 8.0
     card_scale: float = 1.0
+    use_negbin_conceded: bool = True
 
     # Learned global parameters (strictly from training seasons)
     minutos_parcial: float = 25.0
@@ -495,8 +511,12 @@ class PointsModelV2(PointsModel):
         pts_asi = exp_a * float(scoring.assist_points)
         pts_cs = p60 * p_cs_full * cs_mult
 
-        gc_part = esperanza_division(lam_opp * (self.minutos_parcial / 90.0), 2) * gc_pen
-        gc_full = esperanza_division(lam_opp * (self.minutos_completo / 90.0), 2) * gc_pen
+        if getattr(self, "use_negbin_conceded", False):
+            gc_part = esperanza_division_nb(lam_opp * (self.minutos_parcial / 90.0), 2, self.cs_alpha) * gc_pen
+            gc_full = esperanza_division_nb(lam_opp * (self.minutos_completo / 90.0), 2, self.cs_alpha) * gc_pen
+        else:
+            gc_part = esperanza_division(lam_opp * (self.minutos_parcial / 90.0), 2) * gc_pen
+            gc_full = esperanza_division(lam_opp * (self.minutos_completo / 90.0), 2) * gc_pen
         pts_enc = p1 * gc_part + p60 * gc_full
 
         dc_rate = rates["defcon90"].to_numpy()
