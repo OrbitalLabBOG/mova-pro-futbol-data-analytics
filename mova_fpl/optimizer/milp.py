@@ -69,6 +69,12 @@ class OptimizerConfig:
     #: peso del banquillo en el objetivo. Aproxima el valor de las sustituciones
     #: automaticas sin modelarlas: un suplente vale algo, pero mucho menos que un titular.
     bench_weight: float = 0.12
+    #: peso diferenciado para el portero suplente (cuando es None usa bench_weight).
+    #: En FPL real, GKP2 solo entra si falla GKP1 (~0.03), evitando gastar caja en 2 porteros.
+    bench_weight_gk: float | None = None
+    #: pesos ordenados para los 3 suplentes de campo (Bench 1, Bench 2, Bench 3), p. ej.
+    #: (0.18, 0.06, 0.02). Cuando es None mantiene el peso plano bench_weight.
+    bench_slot_weights: tuple[float, float, float] | None = None
     top_k: int = DEFAULT_TOP_K
     cheapest: int = DEFAULT_CHEAPEST
     max_hits_per_gw: int = 2
@@ -252,7 +258,7 @@ def solve(state, xp_matrix: dict, config: OptimizerConfig | None = None, *,
         _fijar_primera_etapa(prob, first_stage, ids, gws[0], s, e, cap, rules)
     prob += _objetivo(prob, ids, gws, xp_matrix, s, e, cap, buy, sell, hits, chip,
                       precio, rules, config, getattr(state, "horizon_sd", None) or {}, frio,
-                      terminal_ft)
+                      terminal_ft, pos=pos)
 
     solver = pulp.PULP_CBC_CMD(msg=1 if config.solver_msg else 0,
                                timeLimit=config.time_limit, threads=1)
@@ -375,7 +381,7 @@ def _restricciones_plantilla(prob, ids, pos, club, s, e, cap, rules, g) -> None:
 
 
 def _objetivo(prob, ids, gws, xp_matrix, s, e, cap, buy, sell, hits, chip, precio,
-              rules, config, sd_matrix, cold_start, terminal_ft=None):
+              rules, config, sd_matrix, cold_start, terminal_ft=None, pos=None):
     """Puntos esperados del horizonte, descontados, menos el coste de los hits.
 
     Los chips entran como productos de binarias, linealizados. Para el bench boost
@@ -387,17 +393,58 @@ def _objetivo(prob, ids, gws, xp_matrix, s, e, cap, buy, sell, hits, chip, preci
     restricciones del mismo problema.
     """
     terminos = []
+    pos_map = pos or {}
+    gk_w = config.bench_weight if config.bench_weight_gk is None else float(config.bench_weight_gk)
+    slot_weights = config.bench_slot_weights
+    if slot_weights is not None:
+        if len(slot_weights) != 3 or any(w < 0.0 or w > 1.0 for w in slot_weights):
+            raise ValueError("bench_slot_weights debe tener 3 pesos en [0, 1]")
+        outfield_ids = [i for i in ids if pos_map.get(i) is not Position.GKP]
+    else:
+        outfield_ids = []
+
     for g in gws:
         fila = xp_matrix[g]
         tc = chip.get(("triple_captain", g))
         bb = chip.get(("bench_boost", g))
+
+        # Ordered outfield bench slots (b1, b2, b3) when bench_slot_weights is enabled
+        b_slots = None
+        if slot_weights is not None and outfield_ids:
+            b_slots = {
+                (k, i): pulp.LpVariable(f"bslot_{k}_{i}_{g}", lowBound=0, upBound=1, cat="Continuous")
+                for k in range(3) for i in outfield_ids
+            }
+            for k in range(3):
+                prob += pulp.lpSum(b_slots[k, i] for i in outfield_ids) == 1, f"bslot_cap_{k}_{g}"
+            for i in outfield_ids:
+                prob += (
+                    b_slots[0, i] + b_slots[1, i] + b_slots[2, i] == s[i, g] - e[i, g],
+                    f"bslot_link_{i}_{g}",
+                )
+
         for i in ids:
             v = float(fila.get(i, 0.0))
             if v == 0.0:
                 continue
             terminos.append(v * e[i, g])
             terminos.append(v * (rules["captain_multiplier"] - 1) * cap[i, g])
-            terminos.append(config.bench_weight * v * (s[i, g] - e[i, g]))
+
+            is_gk = pos_map.get(i) is Position.GKP
+            if is_gk:
+                w_bench = gk_w
+                terminos.append(w_bench * v * (s[i, g] - e[i, g]))
+            elif b_slots is not None:
+                terminos.append(
+                    v * (
+                        slot_weights[0] * b_slots[0, i]
+                        + slot_weights[1] * b_slots[1, i]
+                        + slot_weights[2] * b_slots[2, i]
+                    )
+                )
+            else:
+                w_bench = config.bench_weight
+                terminos.append(w_bench * v * (s[i, g] - e[i, g]))
 
             if tc is not None:
                 # y = cap AND tc  ->  el capitan pasa de x2 a x3
@@ -407,10 +454,18 @@ def _objetivo(prob, ids, gws, xp_matrix, s, e, cap, buy, sell, hits, chip, preci
                 terminos.append(v * y)
             if bb is not None:
                 # z = bb AND (en plantilla, fuera del XI) -> el suplente puntua entero
-                z = pulp.LpVariable(f"bbx_{i}_{g}", lowBound=0, upBound=1)
-                prob += z <= bb, f"bbx_a_{i}_{g}"
-                prob += z <= s[i, g] - e[i, g], f"bbx_b_{i}_{g}"
-                terminos.append((1.0 - config.bench_weight) * v * z)
+                if not is_gk and b_slots is not None:
+                    for k in range(3):
+                        zk = pulp.LpVariable(f"bbxk_{k}_{i}_{g}", lowBound=0, upBound=1)
+                        prob += zk <= bb, f"bbxk_a_{k}_{i}_{g}"
+                        prob += zk <= b_slots[k, i], f"bbxk_b_{k}_{i}_{g}"
+                        terminos.append((1.0 - slot_weights[k]) * v * zk)
+                else:
+                    w_eff = gk_w if is_gk else config.bench_weight
+                    z = pulp.LpVariable(f"bbx_{i}_{g}", lowBound=0, upBound=1)
+                    prob += z <= bb, f"bbx_a_{i}_{g}"
+                    prob += z <= s[i, g] - e[i, g], f"bbx_b_{i}_{g}"
+                    terminos.append((1.0 - w_eff) * v * z)
 
         terminos.append(-rules["hit_cost"] * hits[g])
         if not (cold_start and g == gws[0]):

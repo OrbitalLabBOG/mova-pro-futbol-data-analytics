@@ -264,3 +264,28 @@ def test_temporada_completa_sin_una_sola_violacion():
         linea = Counter(catalogo[e][0] for e in xi if e in catalogo)
         for p, lo in RULES["formation_min"].items():
             assert lo <= linea.get(p, 0) <= RULES["formation_max"][p], f"GW{d.gw}: formacion {dict(linea)}"
+
+
+def test_differentiated_bench_slot_weights_and_gk_weight_legal_and_bb_exact():
+    cands = mercado(n_por_pos=(4, 8, 8, 5), precio_base=4.5, xp_base=2.5, salto=0.2)
+    xp = matriz(cands)
+    cfg = OptimizerConfig(
+        top_k=0,
+        bench_weight_gk=0.03,
+        bench_slot_weights=(0.18, 0.06, 0.02),
+    )
+    sol = solve(estado(cands), xp, cfg)
+    sq = como_squad(sol, 1, cands, bank=to_millions(sol.bank[1]))
+    assert validate_squad(sq, RULES) == []
+
+    # Under Bench Boost, differentiated bench weights must still score 100% of all 15 players + captain
+    st_bb = State(
+        season="2025-26", gw=1, candidates=tuple(cands), squad=None,
+        free_transfers=15, bank=0.0, rules=RULES,
+        chips=get_rules("2025-26").CHIPS,
+        chips_allowed={1: frozenset({"bench_boost"})},
+    )
+    sol_bb = solve(st_bb, xp, cfg)
+    assert sol_bb.chips[1] == "bench_boost"
+    expected_bb_pts = sum(xp[1][i] for i in sol_bb.squad[1]) + xp[1][sol_bb.captain[1]]
+    assert sol_bb.objective == pytest.approx(expected_bb_pts, abs=0.05)
