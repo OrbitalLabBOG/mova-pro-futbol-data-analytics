@@ -36,6 +36,10 @@ V2_EXTRA_FEATURES = [
     "team_changed", "gws_at_club", "is_promoted",
     "price_rank_team_pos", "n_pricier_same_pos", "price_share_team_pos", "price_ratio_to_top_pos",
     "subs_allowed", "is_cold_start", "cs_role_weighted",
+    # v2.2 causal congestion & exponentially weighted workload features
+    "team_rest_days", "short_turnaround", "congested_3g",
+    "cs_min_last2", "fatigue_x_short", "fatigue_90_short",
+    "ewma_min_045", "ewma_start_045",
 ]
 FEATURES_V2 = list(BASE_FEATURES) + V2_EXTRA_FEATURES
 
@@ -107,6 +111,47 @@ def build_v2_features(df: pd.DataFrame) -> pd.DataFrame:
         / (d["cs_n_prev"] + 2.0),
         d["tasa_60"].fillna(0.25),
     )
+
+    # Strictly causal congestion (pre-deadline kickoff timestamps) & workload EWMA
+    if "kickoff_time" in d.columns and d["kickoff_time"].notna().any():
+        ko_series = pd.to_datetime(d["kickoff_time"], errors="coerce", utc=True)
+        tf_cols = ["season", "_team_str", "gw", "fixture"]
+        tf = d[tf_cols].assign(_ko=ko_series).drop_duplicates(tf_cols).sort_values(
+            ["season", "_team_str", "_ko", "gw", "fixture"]
+        )
+        tf["team_rest_days"] = (
+            tf.groupby(["season", "_team_str"], sort=False)["_ko"].diff().dt.total_seconds() / 86400.0
+        ).clip(1.0, 21.0).fillna(7.0)
+        tf["short_turnaround"] = (tf["team_rest_days"] <= 4.0).astype(float)
+        tf["congested_3g"] = (
+            tf.groupby(["season", "_team_str"], sort=False)["team_rest_days"]
+            .transform(lambda s: s.rolling(2, min_periods=1).sum() <= 9.0)
+            .astype(float)
+        )
+        d = d.merge(
+            tf[tf_cols + ["team_rest_days", "short_turnaround", "congested_3g"]],
+            on=tf_cols,
+            how="left",
+        )
+        d["team_rest_days"] = d["team_rest_days"].fillna(7.0)
+        d["short_turnaround"] = d["short_turnaround"].fillna(0.0)
+        d["congested_3g"] = d["congested_3g"].fillna(0.0)
+    else:
+        d["team_rest_days"] = 7.0
+        d["short_turnaround"] = 0.0
+        d["congested_3g"] = 0.0
+
+    gs2 = d.groupby(["player_key", "season"], sort=False)
+    d["cs_min_last2"] = gs2["minutos"].transform(lambda s: s.shift(1).rolling(2, min_periods=1).sum()).fillna(0.0)
+    d["fatigue_x_short"] = d["cs_min_last2"] * d["short_turnaround"]
+    cs_90_last1 = (gs2["minutos"].transform(lambda s: s.shift(1)).fillna(0.0) >= 85.0).astype(float)
+    d["fatigue_90_short"] = cs_90_last1 * d["short_turnaround"]
+    d["ewma_min_045"] = gs2["minutos"].transform(
+        lambda s: s.shift(1).ewm(alpha=0.45, adjust=False).mean()
+    ).fillna(0.0)
+    d["ewma_start_045"] = gs2["_start"].transform(
+        lambda s: s.shift(1).ewm(alpha=0.45, adjust=False).mean()
+    ).fillna(0.0)
     return d
 
 

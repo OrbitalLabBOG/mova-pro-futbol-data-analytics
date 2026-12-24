@@ -281,3 +281,103 @@ def test_build_context_supports_alt_totals_line_3_5():
     assert qual["coverage_ratio"] == 1.0
     assert ctx[0]["lambda_home"] > ctx[0]["lambda_away"]
     assert ctx[0]["lambda_home"] + ctx[0]["lambda_away"] > 3.0
+
+
+def test_minutes_v2_congestion_features_strictly_causal():
+    panel = _synthetic_panel(seasons=("2025-26",), n_gws=5)
+    # Give GW3 a short 3-day turnaround from GW2, others 7 days
+    ko_map = {
+        1: "2025-08-16T14:00:00Z",
+        2: "2025-08-23T14:00:00Z",
+        3: "2025-08-26T19:45:00Z",
+        4: "2025-09-02T14:00:00Z",
+        5: "2025-09-09T14:00:00Z",
+    }
+    panel["kickoff_time"] = panel["gw"].map(ko_map)
+    built = build_v2_features(panel)
+
+    gw3 = built[built["gw"] == 3]
+    gw4 = built[built["gw"] == 4]
+    assert (gw3["short_turnaround"] == 1.0).all()
+    assert (gw4["short_turnaround"] == 0.0).all()
+    assert (gw3["team_rest_days"] < 4.0).all()
+
+    # Mutating GW5 minutes must not change GW1..GW4 congestion/EWMA features
+    mut = panel.copy()
+    mut.loc[mut["gw"] == 5, "minutes"] = 0
+    mut.loc[mut["gw"] == 5, "starts"] = 0
+    built_mut = build_v2_features(mut)
+    cols = ["team_rest_days", "short_turnaround", "congested_3g", "cs_min_last2", "fatigue_x_short", "ewma_min_045"]
+    pd.testing.assert_frame_equal(
+        built.loc[built["gw"] < 5, cols].reset_index(drop=True),
+        built_mut.loc[built_mut["gw"] < 5, cols].reset_index(drop=True),
+    )
+
+
+def test_negbin_conceded_overdispersion_and_poisson_limit():
+    from mova_fpl.models.cleansheet import esperanza_division
+    from mova_fpl.models.points_v2 import esperanza_division_nb
+
+    lam = np.array([0.8, 1.4, 2.2])
+    pois = esperanza_division(lam, 2)
+    nb8 = esperanza_division_nb(lam, 2, alpha=8.0)
+    nb_hi = esperanza_division_nb(lam, 2, alpha=1e5)
+
+    # Overdispersion increases E[floor(GA/2)] relative to Poisson
+    assert np.all(nb8 > pois)
+    # Large alpha converges back to Poisson
+    assert np.allclose(nb_hi, pois, atol=1e-3)
+
+
+def test_model_gate_calibration_and_sliced_bias():
+    from mova_fpl.analytics.model_gate import evaluate_candidate_gate, expected_calibration_error, mincer_zarnowitz
+
+    rng = np.random.default_rng(123)
+    n = 400
+    pred = rng.uniform(0.5, 6.0, size=n)
+    actual = pred + rng.normal(0.0, 0.2, size=n)
+    mz = mincer_zarnowitz(actual, pred)
+    assert 0.95 <= mz["beta"] <= 1.05
+    assert abs(mz["alpha"]) < 0.12
+
+    df = pd.DataFrame({
+        "gw": np.repeat(np.arange(1, 11), 40),
+        "position": np.tile(["GKP", "DEF", "MID", "FWD"], 100),
+        "actual": actual,
+        "xp_base": pred + 0.08,
+        "xp_cand": pred,
+        "xp_overconfident": pred * 1.35,
+    })
+    rep = evaluate_candidate_gate(df, "xp_base", "xp_cand")
+    assert rep["passed"] is True
+    bad = evaluate_candidate_gate(df, "xp_base", "xp_overconfident")
+    assert bad["passed"] is False
+    assert bad["checks"]["mz_beta_ok"] is False
+    assert expected_calibration_error(np.array([0, 1, 1, 0]), np.array([0.1, 0.9, 0.8, 0.2])) < 0.20
+
+
+def test_mc_bonus_simulator_deterministic_conserved_and_jensen_convex():
+    from mova_fpl.models.points_v2 import simulate_match_bonus_mc
+
+    # 22 starters (11 Home, 11 Away); player 0 is an elite FWD (high exp_g) vs player 1 (low exp_g MID)
+    n = 22
+    bps90 = np.full(n, 20.0)
+    exp_g = np.full(n, 0.08)
+    exp_g[0] = 0.85  # elite striker
+    exp_a = np.full(n, 0.08)
+    p_play = np.full(n, 0.95)
+    p60 = np.full(n, 0.90)
+    lam_team = np.array([1.8] * 11 + [1.1] * 11)
+    lam_opp = np.array([1.1] * 11 + [1.8] * 11)
+    pos = np.array(["FWD", "MID", "MID", "MID", "MID", "DEF", "DEF", "DEF", "DEF", "DEF", "GKP"] * 2)
+    team = np.array(["Home"] * 11 + ["Away"] * 11)
+
+    b1 = simulate_match_bonus_mc(bps90, exp_g, exp_a, p_play, p60, lam_team, lam_opp, pos, team, seed=777)
+    b2 = simulate_match_bonus_mc(bps90, exp_g, exp_a, p_play, p60, lam_team, lam_opp, pos, team, seed=777)
+
+    # Strictly deterministic
+    assert np.allclose(b1, b2)
+    # Conserves exact match bonus target (~6.20 pts)
+    assert float(b1.sum()) == pytest.approx(6.20, abs=1e-6)
+    # High-xG striker wins substantially more bonus than low-xG teammate via Jensen convexity
+    assert b1[0] > b1[1] * 3.0
