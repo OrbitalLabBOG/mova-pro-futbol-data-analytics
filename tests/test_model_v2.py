@@ -354,3 +354,30 @@ def test_model_gate_calibration_and_sliced_bias():
     assert bad["passed"] is False
     assert bad["checks"]["mz_beta_ok"] is False
     assert expected_calibration_error(np.array([0, 1, 1, 0]), np.array([0.1, 0.9, 0.8, 0.2])) < 0.20
+
+
+def test_mc_bonus_simulator_deterministic_conserved_and_jensen_convex():
+    from mova_fpl.models.points_v2 import simulate_match_bonus_mc
+
+    # 22 starters (11 Home, 11 Away); player 0 is an elite FWD (high exp_g) vs player 1 (low exp_g MID)
+    n = 22
+    bps90 = np.full(n, 20.0)
+    exp_g = np.full(n, 0.08)
+    exp_g[0] = 0.85  # elite striker
+    exp_a = np.full(n, 0.08)
+    p_play = np.full(n, 0.95)
+    p60 = np.full(n, 0.90)
+    lam_team = np.array([1.8] * 11 + [1.1] * 11)
+    lam_opp = np.array([1.1] * 11 + [1.8] * 11)
+    pos = np.array(["FWD", "MID", "MID", "MID", "MID", "DEF", "DEF", "DEF", "DEF", "DEF", "GKP"] * 2)
+    team = np.array(["Home"] * 11 + ["Away"] * 11)
+
+    b1 = simulate_match_bonus_mc(bps90, exp_g, exp_a, p_play, p60, lam_team, lam_opp, pos, team, seed=777)
+    b2 = simulate_match_bonus_mc(bps90, exp_g, exp_a, p_play, p60, lam_team, lam_opp, pos, team, seed=777)
+
+    # Strictly deterministic
+    assert np.allclose(b1, b2)
+    # Conserves exact match bonus target (~6.20 pts)
+    assert float(b1.sum()) == pytest.approx(6.20, abs=1e-6)
+    # High-xG striker wins substantially more bonus than low-xG teammate via Jensen convexity
+    assert b1[0] > b1[1] * 3.0

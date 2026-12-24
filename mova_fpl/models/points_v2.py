@@ -35,6 +35,135 @@ def esperanza_division_nb(lam: np.ndarray, divisor: int, alpha: float) -> np.nda
     pmf = nbinom.pmf(k, alpha, p[None, :])
     return np.where(arr <= 1e-9, 0.0, np.sum((k // int(divisor)) * pmf, axis=0))
 
+
+def simulate_match_bonus_mc(
+    bps_base_per90: np.ndarray,
+    exp_g: np.ndarray,
+    exp_a: np.ndarray,
+    p_play: np.ndarray,
+    p60: np.ndarray,
+    lam_team: np.ndarray,
+    lam_opp: np.ndarray,
+    pos_arr: np.ndarray,
+    team_arr: np.ndarray,
+    *,
+    cs_alpha: float = 8.0,
+    target_per_match: float = 6.20,
+    n_sims: int = 400,
+    base_sigma: float = 6.5,
+    seed: int = 42,
+) -> np.ndarray:
+    """Deterministic-seed vectorized Monte Carlo Top-3 BPS bonus simulator for one fixture.
+
+    Models match-level coupling (team NegBin goals -> simultaneous clean sheets and
+    discrete goal/assist BPS spikes) so E[Top3(BPS)] captures Jensen convexity.
+    """
+    m = len(bps_base_per90)
+    if m == 0:
+        return np.zeros(0, dtype=float)
+    rng = np.random.default_rng(seed)
+
+    uniq_teams = list(dict.fromkeys(team_arr))
+    team_goals: dict[str, np.ndarray] = {}
+    team_opp_goals: dict[str, np.ndarray] = {}
+    if len(uniq_teams) == 2:
+        t0, t1 = uniq_teams[0], uniq_teams[1]
+        i0 = int(np.where(team_arr == t0)[0][0])
+        i1 = int(np.where(team_arr == t1)[0][0])
+        lam0 = max(0.05, float(lam_team[i0]))
+        lam1 = max(0.05, float(lam_team[i1]))
+        g0 = rng.poisson(rng.gamma(cs_alpha, lam0 / cs_alpha, size=n_sims))
+        g1 = rng.poisson(rng.gamma(cs_alpha, lam1 / cs_alpha, size=n_sims))
+        team_goals[t0], team_opp_goals[t0] = g0, g1
+        team_goals[t1], team_opp_goals[t1] = g1, g0
+    else:
+        for t in uniq_teams:
+            it = int(np.where(team_arr == t)[0][0])
+            lt = max(0.05, float(lam_team[it]))
+            lo = max(0.05, float(lam_opp[it]))
+            team_goals[t] = rng.poisson(rng.gamma(cs_alpha, lt / cs_alpha, size=n_sims))
+            team_opp_goals[t] = rng.poisson(rng.gamma(cs_alpha, lo / cs_alpha, size=n_sims))
+
+    u = rng.random((m, n_sims))
+    played = u < p_play[:, None]
+    played60 = u < p60[:, None]
+    min_frac = np.where(played60, 85.0 / 90.0, np.where(played, 25.0 / 90.0, 0.0))
+
+    p_safe = np.maximum(p_play, 1e-4)
+    g_cond = np.maximum(exp_g / p_safe, 0.0)
+    a_cond = np.maximum(exp_a / p_safe, 0.0)
+
+    g_bps_w = np.where(pos_arr == "FWD", 24.0, np.where(pos_arr == "MID", 18.0, 12.0))
+    is_def_gk = np.isin(pos_arr, ["GKP", "GK", "DEF"])
+    cs_prob_approx = (1.0 + np.maximum(lam_opp, 0.0) / cs_alpha) ** (-cs_alpha)
+    mu_base90 = np.clip(
+        bps_base_per90
+        - (g_bps_w * g_cond + 9.0 * a_cond + np.where(is_def_gk, 12.0 * cs_prob_approx - 4.0 * lam_opp, 0.0)),
+        4.0,
+        32.0,
+    )
+
+    goals_draw = np.zeros((m, n_sims), dtype=float)
+    for t in uniq_teams:
+        idx_t = np.where(team_arr == t)[0]
+        gt = team_goals[t]
+        w = (g_cond[idx_t, None] + 1e-4) * played[idx_t]
+        w_sum = w.sum(axis=0, keepdims=True)
+        max_g = int(gt.max()) if len(gt) > 0 else 0
+        if max_g > 0 and len(idx_t) > 0:
+            probs = np.where(w_sum > 0, w / np.maximum(w_sum, 1e-9), 1.0 / len(idx_t))
+            cdf = np.cumsum(probs, axis=0)
+            cdf[-1, :] = 1.0
+            for k in range(max_g):
+                active_s = gt > k
+                if not active_s.any():
+                    break
+                r_u = rng.random(int(active_s.sum()))
+                picks = np.clip((cdf[:, active_s] < r_u[None, :]).sum(axis=0), 0, len(idx_t) - 1)
+                goals_draw[idx_t[picks], np.where(active_s)[0]] += 1.0
+
+    assists_draw = np.zeros((m, n_sims), dtype=float)
+    for t in uniq_teams:
+        idx_t = np.where(team_arr == t)[0]
+        lt = max(0.2, float(lam_team[idx_t[0]]))
+        scale_t = np.clip(team_goals[t] / lt, 0.0, 4.0)
+        lam_a_sim = np.minimum(a_cond[idx_t, None] * scale_t[None, :], 2.5) * played[idx_t]
+        assists_draw[idx_t] = rng.poisson(lam_a_sim)
+
+    cs_bps = np.zeros((m, n_sims), dtype=float)
+    gc_bps = np.zeros((m, n_sims), dtype=float)
+    for t in uniq_teams:
+        idx_t = np.where(team_arr == t)[0]
+        opp_g = team_opp_goals[t]
+        def_mask = is_def_gk[idx_t][:, None]
+        cs_bps[idx_t] = np.where(def_mask & played60[idx_t] & (opp_g[None, :] == 0), 12.0, 0.0)
+        gc_bps[idx_t] = np.where(def_mask & played[idx_t], -4.0 * opp_g[None, :] * min_frac[idx_t], 0.0)
+
+    noise = rng.normal(0.0, base_sigma, size=(m, n_sims)) * np.sqrt(np.maximum(min_frac, 0.0))
+    bps_total = mu_base90[:, None] * min_frac + g_bps_w[:, None] * goals_draw + 9.0 * assists_draw + cs_bps + gc_bps + noise
+    bps_total = np.where(played, bps_total, -1e6)
+
+    bonus_pts = np.zeros((m, n_sims), dtype=float)
+    k_top = min(3, m)
+    top_idx = np.argpartition(-bps_total, k_top - 1, axis=0)[:k_top, :]
+    top_vals = np.take_along_axis(bps_total, top_idx, axis=0)
+    order = np.argsort(-top_vals, axis=0)
+    sorted_idx = np.take_along_axis(top_idx, order, axis=0)
+    sim_arange = np.arange(n_sims)
+    if k_top >= 1:
+        bonus_pts[sorted_idx[0], sim_arange] = 3.0
+    if k_top >= 2:
+        bonus_pts[sorted_idx[1], sim_arange] = 2.0
+    if k_top >= 3:
+        bonus_pts[sorted_idx[2], sim_arange] = 1.0
+
+    bonus_pts = np.where(played, bonus_pts, 0.0)
+    mean_bon = bonus_pts.mean(axis=1)
+    total_bon = float(mean_bon.sum())
+    if total_bon > 1e-6:
+        mean_bon = mean_bon * (float(target_per_match) / total_bon)
+    return mean_bon
+
 _RATE_SPECS = (
     ("goals_scored", "g90"),
     ("assists", "a90"),
@@ -75,6 +204,9 @@ class PointsModelV2(PointsModel):
     cs_alpha: float = 8.0
     card_scale: float = 1.0
     use_negbin_conceded: bool = True
+    use_mc_bonus: bool = True
+    mc_bonus_weight: float = 0.50
+    mc_bonus_sims: int = 400
 
     # Learned global parameters (strictly from training seasons)
     minutos_parcial: float = 25.0
@@ -539,12 +671,40 @@ class PointsModelV2(PointsModel):
 
         pts_bonus = np.zeros(n, dtype=float)
         if self.use_match_bonus and "fixture" in work.columns:
-            for _, idx in work.groupby("fixture", sort=False).groups.items():
+            use_mc = bool(getattr(self, "use_mc_bonus", False))
+            mc_w = float(getattr(self, "mc_bonus_weight", 0.50)) if use_mc else 0.0
+            mc_sims = int(getattr(self, "mc_bonus_sims", 400))
+            pos_arr_str = pos_series.to_numpy(dtype=str)
+            team_arr_str = work["team"].astype(str).to_numpy()
+            bps90_arr = rates["bps90"].to_numpy(dtype=float)
+            for fid, idx in work.groupby("fixture", sort=False).groups.items():
                 pos_idx = np.asarray(idx, dtype=int)
                 raw_w = np.power(np.maximum(bps_score[pos_idx], 0.0), self.bonus_gamma) * p_play[pos_idx]
                 sw = float(raw_w.sum())
-                if sw > 1e-6:
-                    pts_bonus[pos_idx] = self.bonus_target_per_match * (raw_w / sw)
+                bon_pl = self.bonus_target_per_match * (raw_w / sw) if sw > 1e-6 else np.zeros(len(pos_idx), dtype=float)
+                if mc_w > 0.0:
+                    try:
+                        seed_val = 10000 + abs(int(fid))
+                    except (TypeError, ValueError):
+                        seed_val = 10000 + (abs(hash(str(fid))) % 100000)
+                    bon_mc = simulate_match_bonus_mc(
+                        bps90_arr[pos_idx],
+                        exp_g[pos_idx],
+                        exp_a[pos_idx],
+                        p_play[pos_idx],
+                        p60[pos_idx],
+                        lam_team[pos_idx],
+                        lam_opp[pos_idx],
+                        pos_arr_str[pos_idx],
+                        team_arr_str[pos_idx],
+                        cs_alpha=self.cs_alpha,
+                        target_per_match=self.bonus_target_per_match,
+                        n_sims=mc_sims,
+                        seed=seed_val,
+                    )
+                    pts_bonus[pos_idx] = (1.0 - mc_w) * bon_pl + mc_w * bon_mc
+                else:
+                    pts_bonus[pos_idx] = bon_pl
         else:
             pts_bonus = 0.012 * bps_score
 
